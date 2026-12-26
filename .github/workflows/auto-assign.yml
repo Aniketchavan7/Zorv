@@ -19,7 +19,13 @@ jobs:
             const issue = context.payload.issue;
             const commenter = context.payload.comment.user.login;
 
-            if (issue.assignees.length > 0) {
+            const { data: freshIssue } = await github.rest.issues.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+            });
+
+            if (freshIssue.assignee || (freshIssue.assignees && freshIssue.assignees.length > 0)) {
               return;
             }
 
