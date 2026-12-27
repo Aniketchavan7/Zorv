@@ -89,3 +89,64 @@ test('signaling server health, origin allowlist, room/signal relay, peer-left, a
     child.kill('SIGTERM');
   }
 });
+
+test('signaling server enforces configurable per-connection and per-IP rate limits', async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      RATE_LIMIT_WINDOW_MS: '5000',
+      RATE_LIMIT_MAX_MSGS: '3',
+      RATE_LIMIT_IP_MAX_MSGS: '5',
+      MAX_CONNS_PER_IP: '2',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForHealth(port);
+
+    // 1. Per-IP concurrent connection cap (MAX_CONNS_PER_IP = 2)
+    const ws1 = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise<void>((r) => ws1.once('open', () => r()));
+    const ws2 = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise<void>((r) => ws2.once('open', () => r()));
+
+    const thirdClosed = await new Promise<number>((resolveClose) => {
+      const ws3 = new WebSocket(`ws://127.0.0.1:${port}`);
+      ws3.on('close', (code) => resolveClose(code));
+    });
+    assert.equal(thirdClosed, 1008);
+
+    // Closing ws2 frees a slot for a new connection
+    await new Promise<void>((r) => {
+      ws2.once('close', () => r());
+      ws2.close();
+    });
+
+    // 2. Per-connection message rate limit (RATE_LIMIT_MAX_MSGS = 3 -> 4th message closes with 1008)
+    const ws1Closed = new Promise<number>((resolveClose) => ws1.once('close', (code) => resolveClose(code)));
+    for (let i = 0; i < 4; i += 1) {
+      ws1.send(JSON.stringify({ type: 'noop' }));
+    }
+    assert.equal(await ws1Closed, 1008);
+
+    // 3. Per-IP message rate limit across connections (3 accepted on ws1; 3rd msg on ws4 hits 6 > 5 -> 1008)
+    const ws4 = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise<void>((r) => ws4.once('open', () => r()));
+    const ws4Closed = new Promise<number>((resolveClose, rejectClose) => {
+      const timer = setTimeout(() => rejectClose(new Error('Timed out waiting for ws4 close')), 3000);
+      ws4.once('close', (code) => {
+        clearTimeout(timer);
+        resolveClose(code);
+      });
+    });
+    ws4.send(JSON.stringify({ type: 'noop' }));
+    ws4.send(JSON.stringify({ type: 'noop' }));
+    ws4.send(JSON.stringify({ type: 'noop' }));
+    assert.equal(await ws4Closed, 1008);
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
