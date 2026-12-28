@@ -1,3 +1,5 @@
+> **Please read [Contributing.md](Contributing.md) before contributing!** Thank you for taking the time to improve Zorv.
+
 ## Summary
 <!-- Briefly describe what this PR changes and link the issue: Closes #<number> -->
 
