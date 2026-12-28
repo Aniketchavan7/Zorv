@@ -1,4 +1,4 @@
-import { Annotation, StateEffect, StateField, type AnnotationType, type Extension, type Range } from '@codemirror/state';
+import { Annotation, StateEffect, StateField, type AnnotationType, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 
 export interface LocalTextChange {
@@ -36,7 +36,10 @@ export const remoteSyncAnnotation = Annotation.define<boolean>();
 export const setRemoteCursorsEffect = StateEffect.define<RemotePeerCursor[]>();
 
 class RemoteCursorWidget extends WidgetType {
-  constructor(private readonly peer: RemotePeerCursor) {
+  constructor(
+    private readonly peer: RemotePeerCursor,
+    private readonly labelBelow = false,
+  ) {
     super();
   }
 
@@ -46,7 +49,8 @@ class RemoteCursorWidget extends WidgetType {
       other.peer.cursor === this.peer.cursor &&
       other.peer.anchor === this.peer.anchor &&
       other.peer.head === this.peer.head &&
-      other.peer.color === this.peer.color
+      other.peer.color === this.peer.color &&
+      other.labelBelow === this.labelBelow
     );
   }
 
@@ -57,8 +61,14 @@ class RemoteCursorWidget extends WidgetType {
 
     const label = document.createElement('span');
     label.className = 'cm-remote-cursor-label';
+
+    if (this.labelBelow) {
+      label.classList.add('cm-remote-cursor-label-below');
+    }
+
     label.textContent = this.peer.peerId.slice(0, 8);
     wrapper.appendChild(label);
+
     return wrapper;
   }
 
@@ -80,19 +90,29 @@ function safePeerColor(color: string): string {
   return /^#[\da-f]{3}(?:[\da-f]{3})?$/i.test(color) ? color : '#58a6ff';
 }
 
-function buildCursorDecorations(peers: RemotePeerCursor[], docLength: number): DecorationSetType {
+function buildCursorDecorations(
+  peers: RemotePeerCursor[],
+  doc: Text,
+): DecorationSetType {
   const ranges: Range<Decoration>[] = [];
+  const docLength = doc.length;
 
   for (const peer of peers) {
-    if (!peer || typeof peer.peerId !== 'string' || peer.peerId.length === 0) continue;
-    const color = safePeerColor(typeof peer.color === 'string' ? peer.color : '#58a6ff');
+    if (!peer || typeof peer.peerId !== 'string' || peer.peerId.length === 0) {
+      continue;
+    }
+
+    const color = safePeerColor(
+      typeof peer.color === 'string' ? peer.color : '#58a6ff',
+    );
+
     const cursor = finiteOffset(peer.cursor, 0, docLength);
     const anchor = finiteOffset(peer.anchor, cursor, docLength);
     const head = finiteOffset(peer.head, cursor, docLength);
+
     const from = Math.min(anchor, head);
     const to = Math.max(anchor, head);
 
-    // A collapsed selection is represented by the cursor widget only.
     if (from < to) {
       ranges.push(
         Decoration.mark({
@@ -102,17 +122,26 @@ function buildCursorDecorations(peers: RemotePeerCursor[], docLength: number): D
       );
     }
 
+    const labelBelow = doc.lineAt(head).number === 1;
+
     ranges.push(
       Decoration.widget({
-        widget: new RemoteCursorWidget({ ...peer, color, cursor: head, anchor, head }),
+        widget: new RemoteCursorWidget(
+          { ...peer, color, cursor: head, anchor, head },
+          labelBelow,
+        ),
         side: 1,
       }).range(head),
     );
   }
 
-  // RangeSet requires ranges to be ordered by position. Stable ordering also
-  // makes overlapping peer selections deterministic.
-  ranges.sort((a, b) => a.from - b.from || a.value.startSide - b.value.startSide || a.to - b.to);
+  ranges.sort(
+    (a, b) =>
+      a.from - b.from ||
+      a.value.startSide - b.value.startSide ||
+      a.to - b.to,
+  );
+
   return Decoration.set(ranges, true);
 }
 
@@ -120,21 +149,27 @@ export const remoteCursorsField = StateField.define<DecorationSetType>({
   create() {
     return Decoration.none;
   },
+
   update(decorations, tr) {
     let latestPeers: RemotePeerCursor[] | null = null;
+
     for (const effect of tr.effects) {
       if (effect.is(setRemoteCursorsEffect)) {
         latestPeers = effect.value;
       }
     }
+
     if (latestPeers !== null) {
-      return buildCursorDecorations(latestPeers, tr.newDoc.length);
+      return buildCursorDecorations(latestPeers, tr.newDoc);
     }
+
     if (tr.docChanged) {
       return decorations.map(tr.changes);
     }
+
     return decorations;
   },
+
   provide: (field) => EditorView.decorations.from(field),
 });
 
