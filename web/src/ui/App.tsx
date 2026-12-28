@@ -7,7 +7,10 @@ import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePee
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
 
-const PEER_COLORS = ['#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353', '#f778ba'];
+const PEER_COLORS = [
+  '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
+  '#f778ba', '#56d4dd', '#ffa657', '#a5d6ff', '#d2a8ff', '#7ee787',
+];
 
 const INITIAL_STATS: DocStats = {
   activeChars: 0,
@@ -47,12 +50,30 @@ function generateIdentity(): { clientId: string; peerId: string } {
   };
 }
 
-function colorForPeer(peerId: string): string {
+function colorForPeer(peerId: string, occupied: ReadonlySet<string> = new Set()): string {
   let hash = 0;
   for (let i = 0; i < peerId.length; i += 1) {
     hash = (hash * 31 + peerId.charCodeAt(i)) >>> 0;
   }
-  return PEER_COLORS[hash % PEER_COLORS.length];
+  const start = hash % PEER_COLORS.length;
+  for (let offset = 0; offset < PEER_COLORS.length; offset += 1) {
+    const color = PEER_COLORS[(start + offset) % PEER_COLORS.length];
+    if (!occupied.has(color)) return color;
+  }
+  return PEER_COLORS[start];
+}
+
+// Assign colors in peer-ID order, not arrival order. Every client with the same
+// membership set therefore renders the same peer with the same color.
+function colorAssignments(peerIds: string[]): Map<string, string> {
+  const assigned = new Map<string, string>();
+  const occupied = new Set<string>();
+  for (const peerId of [...new Set(peerIds)].sort()) {
+    const color = colorForPeer(peerId, occupied);
+    assigned.set(peerId, color);
+    occupied.add(color);
+  }
+  return assigned;
 }
 
 function readSignalingUrl(): string {
@@ -141,6 +162,8 @@ export function App() {
   const sawRemoteWhilePendingRef = useRef<boolean>(false);
   const knownOpIdsRef = useRef<Set<number>>(new Set());
   const lastCursorSentRef = useRef<number>(0);
+  const pendingCursorRef = useRef<{ anchor: number; head: number } | null>(null);
+  const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const callWorker = useCallback(<T extends WorkerResponse>(req: WorkerRequest): Promise<T> => {
     const worker = workerRef.current;
@@ -374,17 +397,28 @@ export function App() {
       },
       onPeersChange: (peers) => {
         setConnectedPeers(peers);
-        if (peers.length === 1 && peers[0] === 'ws-relay') {
-          return;
-        }
+
+        // The relay is a transport endpoint, not an editor peer.
+        // Always reconcile remote cursors against actual editor peers.
+        const activePeerIds = new Set(
+          peers.filter((peerId) => peerId !== 'ws-relay'),
+        );
+
         setRemoteCursorsMap((prev) => {
-          const activeSet = new Set(peers);
+          const survivingIds = Object.keys(prev).filter((id) =>
+            activePeerIds.has(id),
+          );
+
+          const colors = colorAssignments(survivingIds);
           const next: Record<string, RemotePeerCursor> = {};
-          for (const [id, cursor] of Object.entries(prev)) {
-            if (activeSet.has(id)) {
-              next[id] = cursor;
-            }
+
+          for (const id of survivingIds) {
+            next[id] = {
+              ...prev[id],
+              color: colors.get(id) ?? prev[id].color,
+            };
           }
+
           return next;
         });
       },
@@ -395,18 +429,29 @@ export function App() {
         if (!payload || typeof payload !== 'object') {
           return;
         }
-        const cursorVal = (payload as { cursor?: unknown }).cursor;
-        if (typeof cursorVal !== 'number' || !Number.isFinite(cursorVal)) {
-          return;
-        }
-        setRemoteCursorsMap((prev) => ({
-          ...prev,
-          [peerId]: {
+        const presence = payload as { cursor?: unknown; anchor?: unknown; head?: unknown };
+        const cursorVal = presence.cursor;
+        if (typeof cursorVal !== 'number' || !Number.isFinite(cursorVal)) return;
+        const anchor = typeof presence.anchor === 'number' && Number.isFinite(presence.anchor)
+          ? presence.anchor : cursorVal;
+        const head = typeof presence.head === 'number' && Number.isFinite(presence.head)
+          ? presence.head : cursorVal;
+        setRemoteCursorsMap((prev) => {
+          const peerIds = [...Object.keys(prev).filter((id) => id !== peerId), peerId];
+          const colors = colorAssignments(peerIds);
+          const next: Record<string, RemotePeerCursor> = {};
+          for (const [id, peer] of Object.entries(prev) as Array<[string, RemotePeerCursor]>) {
+            next[id] = { ...peer, color: colors.get(id) ?? peer.color };
+          }
+          next[peerId] = {
             peerId,
             cursor: cursorVal,
-            color: colorForPeer(peerId),
-          },
-        }));
+            anchor,
+            head,
+            color: colors.get(peerId) ?? colorForPeer(peerId),
+          };
+          return next;
+        });
       },
     });
 
@@ -486,13 +531,38 @@ export function App() {
     [callWorker, enqueue, persistAndCompact, refreshStatsAndText],
   );
 
-  const handleCursorChange = useCallback((offset: number) => {
-    const now = performance.now();
-    if (now - lastCursorSentRef.current < 40) {
+  const handleCursorChange = useCallback((anchor: number, head: number) => {
+    // Keep the latest selection and use a trailing send. A pure leading throttle
+    // can drop the final selection when the user stops moving within 40ms.
+    pendingCursorRef.current = { anchor, head };
+    const sendLatest = () => {
+      cursorTimerRef.current = null;
+      const latest = pendingCursorRef.current;
+      if (!latest) return;
+      pendingCursorRef.current = null;
+      lastCursorSentRef.current = performance.now();
+      transportRef.current?.broadcastPresence({
+        cursor: latest.head,
+        anchor: latest.anchor,
+        head: latest.head,
+      });
+    };
+    const elapsed = performance.now() - lastCursorSentRef.current;
+    if (elapsed >= 40) {
+      if (cursorTimerRef.current !== null) {
+        clearTimeout(cursorTimerRef.current);
+        cursorTimerRef.current = null;
+      }
+      sendLatest();
       return;
     }
-    lastCursorSentRef.current = now;
-    transportRef.current?.broadcastPresence({ cursor: offset });
+    if (cursorTimerRef.current === null) {
+      cursorTimerRef.current = setTimeout(sendLatest, Math.max(0, 40 - elapsed));
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
   }, []);
 
   const handleCopyLink = useCallback(async () => {

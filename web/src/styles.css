@@ -354,6 +354,12 @@ body,
   z-index: 20;
 }
 
+/* Remote selections use a peer-specific translucent highlight. */
+.cm-remote-selection {
+  background-color: color-mix(in srgb, var(--peer-color, #58a6ff) 24%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--peer-color, #58a6ff) 65%, transparent);
+}
+
 /* Inspector Sidebar */
 .inspector {
   width: 348px;
