@@ -17,16 +17,12 @@ jobs:
         with:
           script: |
             const body = context.payload.comment.body || '';
-            const asksForAssignment = /\b(assign|claim|work on|take this|pick this|handle this)\b/i.test(body);
-            if (!asksForAssignment) return;
-
-            const mentionsProgram = /\b(wocs|swoc|ecwoc|independent)\b/i.test(body);
-            if (mentionsProgram) return;
+            if (body.toLowerCase().includes('assign')) return;
 
             const user = context.payload.comment.user.login;
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: `Hi @${user}, thanks for your interest in contributing to Zorv!\n\nPlease mention which program you are participating in (**WOCS**, **SWoC**, **ECWoC**, or **Independent**) so that maintainers can apply the appropriate label to this issue and its connecting PR.`
+              body: `Hi @${user}, thanks for your interest in contributing to Zorv!\n\nPlease mention which program you are participating in (**WOCS**, **SWoC**, **ECWoC**, or **Independent**) and include \`assign\` in your comment so that maintainers can assign the issue and apply the appropriate label to it and its connecting PR.`
             });
