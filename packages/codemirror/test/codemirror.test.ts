@@ -39,6 +39,80 @@ test('remoteCursorsField sanitizes NaN and applies the last effect', () => {
   assert.equal(tr.state.field(remoteCursorsField).size, 1);
 });
 
+test('remote cursors render both selection ranges and cursor widgets', () => {
+  const state = EditorState.create({ doc: 'abcdefghij', extensions: [remoteCursorsField] });
+  const tr = state.update({
+    effects: [setRemoteCursorsEffect.of([
+      { peerId: 'peer-a', cursor: 5, anchor: 2, head: 5, color: '#58a6ff' },
+      { peerId: 'peer-b', cursor: 8, anchor: 8, head: 8, color: '#3fb950' },
+    ])],
+  });
+  // One mark for peer-a's non-empty selection and one cursor widget per peer.
+  assert.equal(tr.state.field(remoteCursorsField).size, 3);
+});
+
+test('remote selections normalize direction and clamp offsets to the document', () => {
+  const state = EditorState.create({ doc: 'abcdef', extensions: [remoteCursorsField] });
+  const tr = state.update({
+    effects: [setRemoteCursorsEffect.of([
+      { peerId: 'peer-a', cursor: 99, anchor: 5, head: 2, color: '#58a6ff' },
+    ])],
+  });
+  const decorations = tr.state.field(remoteCursorsField);
+  assert.equal(decorations.size, 2);
+  const ranges: Array<{ from: number; to: number }> = [];
+  decorations.between(0, 6, (from, to) => {
+    ranges.push({ from, to });
+  });
+  ranges.sort((a, b) => a.from - b.from || a.to - b.to);
+  assert.deepEqual(ranges, [{ from: 2, to: 2 }, { from: 2, to: 5 }]);
+});
+
+test('remote decorations reject invalid peer identities and sanitize peer colors', () => {
+  const state = EditorState.create({ doc: 'abcdef', extensions: [remoteCursorsField] });
+  const next = state.update({
+    effects: [setRemoteCursorsEffect.of([
+      { peerId: '', cursor: 2, anchor: 1, head: 2, color: '#fff' },
+      { peerId: 'peer-safe', cursor: 4, anchor: 1, head: 4, color: 'red; background:url(javascript:alert(1))' },
+    ])],
+  }).state;
+  const decorations = next.field(remoteCursorsField);
+  assert.equal(decorations.size, 2);
+  let markStyle = '';
+  decorations.between(0, 6, (_from, _to, value) => {
+    if (value.spec.class === 'cm-remote-selection') {
+      markStyle = value.spec.attributes?.style ?? '';
+    }
+  });
+  assert.equal(markStyle, '--peer-color: #58a6ff');
+});
+
+test('remote decorations map through local document changes', () => {
+  const state = EditorState.create({ doc: 'abcdef', extensions: [remoteCursorsField] });
+  const withPeer = state.update({
+    effects: [setRemoteCursorsEffect.of([
+      { peerId: 'peer-a', cursor: 4, anchor: 2, head: 4, color: '#58a6ff' },
+    ])],
+  }).state;
+  const edited = withPeer.update({ changes: { from: 0, to: 0, insert: 'XX' } }).state;
+  const ranges: Array<{ from: number; to: number }> = [];
+  edited.field(remoteCursorsField).between(0, edited.doc.length, (from, to) => {
+    ranges.push({ from, to });
+  });
+  assert.deepEqual(ranges, [{ from: 4, to: 6 }, { from: 6, to: 6 }]);
+});
+
+test('empty peer updates clear all stale remote decorations', () => {
+  const state = EditorState.create({ doc: 'hello', extensions: [remoteCursorsField] });
+  const withPeer = state.update({
+    effects: [setRemoteCursorsEffect.of([
+      { peerId: 'peer-a', cursor: 2, anchor: 1, head: 2, color: '#58a6ff' },
+    ])],
+  }).state;
+  const cleared = withPeer.update({ effects: [setRemoteCursorsEffect.of([])] }).state;
+  assert.equal(cleared.field(remoteCursorsField).size, 0);
+});
+
 test('remoteSyncAnnotation distinguishes remote sync from local edits', () => {
   const localChanges: LocalTextChange[] = [];
   let state = EditorState.create({ doc: 'hello' });

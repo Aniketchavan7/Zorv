@@ -1,4 +1,4 @@
-import { Annotation, StateEffect, StateField, type AnnotationType, type Extension, type Range } from '@codemirror/state';
+import { Annotation, StateEffect, StateField, type AnnotationType, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 
 export interface LocalTextChange {
@@ -10,6 +10,10 @@ export interface LocalTextChange {
 export interface RemotePeerCursor {
   peerId: string;
   cursor: number;
+  /** Selection anchor in document UTF-16 offsets. Defaults to cursor. */
+  anchor?: number;
+  /** Selection head in document UTF-16 offsets. Defaults to cursor. */
+  head?: number;
   color: string;
 }
 
@@ -19,6 +23,7 @@ export interface ZorvCollabDoc {
 
 export interface ZorvAwareness {
   setLocalCursor?: (offset: number) => void;
+  setLocalSelection?: (anchor: number, head: number) => void;
   subscribe?: (listener: (peers: RemotePeerCursor[]) => void) => () => void;
 }
 
@@ -31,7 +36,10 @@ export const remoteSyncAnnotation = Annotation.define<boolean>();
 export const setRemoteCursorsEffect = StateEffect.define<RemotePeerCursor[]>();
 
 class RemoteCursorWidget extends WidgetType {
-  constructor(private readonly peer: RemotePeerCursor) {
+  constructor(
+    private readonly peer: RemotePeerCursor,
+    private readonly labelBelow = false,
+  ) {
     super();
   }
 
@@ -39,7 +47,10 @@ class RemoteCursorWidget extends WidgetType {
     return (
       other.peer.peerId === this.peer.peerId &&
       other.peer.cursor === this.peer.cursor &&
-      other.peer.color === this.peer.color
+      other.peer.anchor === this.peer.anchor &&
+      other.peer.head === this.peer.head &&
+      other.peer.color === this.peer.color &&
+      other.labelBelow === this.labelBelow
     );
   }
 
@@ -50,8 +61,14 @@ class RemoteCursorWidget extends WidgetType {
 
     const label = document.createElement('span');
     label.className = 'cm-remote-cursor-label';
+
+    if (this.labelBelow) {
+      label.classList.add('cm-remote-cursor-label-below');
+    }
+
     label.textContent = this.peer.peerId.slice(0, 8);
     wrapper.appendChild(label);
+
     return wrapper;
   }
 
@@ -62,43 +79,97 @@ class RemoteCursorWidget extends WidgetType {
 
 type DecorationSetType = ReturnType<typeof Decoration.set>;
 
-function buildCursorDecorations(peers: RemotePeerCursor[], docLength: number): DecorationSetType {
-  const sorted = [...peers]
-    .map((p) => {
-      const raw = Number.isFinite(p.cursor) ? Math.trunc(p.cursor) : 0;
-      return { ...p, cursor: Math.max(0, Math.min(docLength, raw)) };
-    })
-    .sort((a, b) => a.cursor - b.cursor);
+function finiteOffset(value: unknown, fallback: number, docLength: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.min(docLength, Math.trunc(value)));
+}
 
-  const ranges: Range<Decoration>[] = sorted.map((peer) =>
-    Decoration.widget({
-      widget: new RemoteCursorWidget(peer),
-      side: 1,
-    }).range(peer.cursor),
+// Presence is received from other clients. Restrict colors to simple CSS color
+// tokens so an untrusted peer cannot inject arbitrary declarations into marks.
+function safePeerColor(color: string): string {
+  return /^#[\da-f]{3}(?:[\da-f]{3})?$/i.test(color) ? color : '#58a6ff';
+}
+
+function buildCursorDecorations(
+  peers: RemotePeerCursor[],
+  doc: Text,
+): DecorationSetType {
+  const ranges: Range<Decoration>[] = [];
+  const docLength = doc.length;
+
+  for (const peer of peers) {
+    if (!peer || typeof peer.peerId !== 'string' || peer.peerId.length === 0) {
+      continue;
+    }
+
+    const color = safePeerColor(
+      typeof peer.color === 'string' ? peer.color : '#58a6ff',
+    );
+
+    const cursor = finiteOffset(peer.cursor, 0, docLength);
+    const anchor = finiteOffset(peer.anchor, cursor, docLength);
+    const head = finiteOffset(peer.head, cursor, docLength);
+
+    const from = Math.min(anchor, head);
+    const to = Math.max(anchor, head);
+
+    if (from < to) {
+      ranges.push(
+        Decoration.mark({
+          class: 'cm-remote-selection',
+          attributes: { style: `--peer-color: ${color}` },
+        }).range(from, to),
+      );
+    }
+
+    const labelBelow = doc.lineAt(head).number === 1;
+
+    ranges.push(
+      Decoration.widget({
+        widget: new RemoteCursorWidget(
+          { ...peer, color, cursor: head, anchor, head },
+          labelBelow,
+        ),
+        side: 1,
+      }).range(head),
+    );
+  }
+
+  ranges.sort(
+    (a, b) =>
+      a.from - b.from ||
+      a.value.startSide - b.value.startSide ||
+      a.to - b.to,
   );
 
-  return Decoration.set(ranges);
+  return Decoration.set(ranges, true);
 }
 
 export const remoteCursorsField = StateField.define<DecorationSetType>({
   create() {
     return Decoration.none;
   },
+
   update(decorations, tr) {
     let latestPeers: RemotePeerCursor[] | null = null;
+
     for (const effect of tr.effects) {
       if (effect.is(setRemoteCursorsEffect)) {
         latestPeers = effect.value;
       }
     }
+
     if (latestPeers !== null) {
-      return buildCursorDecorations(latestPeers, tr.newDoc.length);
+      return buildCursorDecorations(latestPeers, tr.newDoc);
     }
+
     if (tr.docChanged) {
       return decorations.map(tr.changes);
     }
+
     return decorations;
   },
+
   provide: (field) => EditorView.decorations.from(field),
 });
 
@@ -217,8 +288,13 @@ export function zorvCollab(
       }
     }
 
-    if ((update.selectionSet || update.docChanged) && awareness?.setLocalCursor) {
-      awareness.setLocalCursor(update.state.selection.main.head);
+    if (update.selectionSet || update.docChanged) {
+      const selection = update.state.selection.main;
+      if (awareness?.setLocalSelection) {
+        awareness.setLocalSelection(selection.anchor, selection.head);
+      } else if (awareness?.setLocalCursor) {
+        awareness.setLocalCursor(selection.head);
+      }
     }
   });
 

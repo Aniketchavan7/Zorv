@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getOrCreateRoomKeyStateFromHash, type RoomKeyStatus } from '../net/crypto';
 import { P2PTransport, type TrafficEvent, type TransportMode } from '../net/transport';
 import type { DocStats, WorkerRequest, WorkerResponse } from '../worker/crdt.worker';
-import { appendDelta, loadRoomState, saveSnapshot } from '../worker/persistence';
+import { appendDelta, loadRoomState, PersistenceSession, saveSnapshot } from '../worker/persistence';
 import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePeerCursor } from './EditorPane';
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
 
-const PEER_COLORS = ['#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353', '#f778ba'];
+const PEER_COLORS = [
+  '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
+  '#f778ba', '#56d4dd', '#ffa657', '#a5d6ff', '#d2a8ff', '#7ee787',
+];
 
 const INITIAL_STATS: DocStats = {
   activeChars: 0,
@@ -47,12 +50,30 @@ function generateIdentity(): { clientId: string; peerId: string } {
   };
 }
 
-function colorForPeer(peerId: string): string {
+function colorForPeer(peerId: string, occupied: ReadonlySet<string> = new Set()): string {
   let hash = 0;
   for (let i = 0; i < peerId.length; i += 1) {
     hash = (hash * 31 + peerId.charCodeAt(i)) >>> 0;
   }
-  return PEER_COLORS[hash % PEER_COLORS.length];
+  const start = hash % PEER_COLORS.length;
+  for (let offset = 0; offset < PEER_COLORS.length; offset += 1) {
+    const color = PEER_COLORS[(start + offset) % PEER_COLORS.length];
+    if (!occupied.has(color)) return color;
+  }
+  return PEER_COLORS[start];
+}
+
+// Assign colors in peer-ID order, not arrival order. Every client with the same
+// membership set therefore renders the same peer with the same color.
+function colorAssignments(peerIds: string[]): Map<string, string> {
+  const assigned = new Map<string, string>();
+  const occupied = new Set<string>();
+  for (const peerId of [...new Set(peerIds)].sort()) {
+    const color = colorForPeer(peerId, occupied);
+    assigned.set(peerId, color);
+    occupied.add(color);
+  }
+  return assigned;
 }
 
 function readSignalingUrl(): string {
@@ -126,6 +147,8 @@ export function App() {
   const [remoteCursorsMap, setRemoteCursorsMap] = useState<Record<string, RemotePeerCursor>>({});
   const [cryptoKey, setCryptoKey] = useState<CryptoKey | null>(null);
   const [roomKeyStatus, setRoomKeyStatus] = useState<RoomKeyStatus>('active');
+  const [storageWarning, setStorageWarning] = useState('');
+  const persistenceRef = useRef<PersistenceSession | null>(null);
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -141,6 +164,8 @@ export function App() {
   const sawRemoteWhilePendingRef = useRef<boolean>(false);
   const knownOpIdsRef = useRef<Set<number>>(new Set());
   const lastCursorSentRef = useRef<number>(0);
+  const pendingCursorRef = useRef<{ anchor: number; head: number } | null>(null);
+  const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const callWorker = useCallback(<T extends WorkerResponse>(req: WorkerRequest): Promise<T> => {
     const worker = workerRef.current;
@@ -184,47 +209,55 @@ export function App() {
     [callWorker],
   );
 
+  const compact = useCallback(async () => {
+    const svRes = await callWorker<Extract<WorkerResponse, { type: 'getStateVector' }>>({
+      type: 'getStateVector',
+    });
+    const safeFrontier = transportRef.current?.getSafeFrontier(svRes.stateVector) ?? svRes.stateVector;
+    const [snapRes, undoRes] = await Promise.all([
+      callWorker<Extract<WorkerResponse, { type: 'compactSnapshotAt' }>>({
+        type: 'compactSnapshotAt',
+        stateVector: safeFrontier,
+      }),
+      callWorker<Extract<WorkerResponse, { type: 'serializeUndo' }>>({
+        type: 'serializeUndo',
+      }),
+    ]);
+    if (snapRes.snapshot.byteLength > 0) {
+      const snapshotOpIds = new Set(knownOpIdsRef.current);
+      const saved = await saveSnapshot(
+        roomId,
+        snapRes.snapshot,
+        cryptoKeyRef.current,
+        undoRes.data,
+        snapshotOpIds,
+      );
+      if (saved) {
+        for (const id of snapshotOpIds) {
+          knownOpIdsRef.current.delete(id);
+        }
+      }
+    }
+  }, [callWorker, roomId]);
+
   const persistAndCompact = useCallback(
     async (delta: Uint8Array) => {
       if (delta.byteLength === 0) {
         return;
       }
-      const { recordId, shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
-      if (recordId >= 0) {
-        knownOpIdsRef.current.add(recordId);
-      }
-      if (shouldCompact) {
-        const svRes = await callWorker<Extract<WorkerResponse, { type: 'getStateVector' }>>({
-          type: 'getStateVector',
-        });
-        const safeFrontier = transportRef.current?.getSafeFrontier(svRes.stateVector) ?? svRes.stateVector;
-        const [snapRes, undoRes] = await Promise.all([
-          callWorker<Extract<WorkerResponse, { type: 'compactSnapshotAt' }>>({
-            type: 'compactSnapshotAt',
-            stateVector: safeFrontier,
-          }),
-          callWorker<Extract<WorkerResponse, { type: 'serializeUndo' }>>({
-            type: 'serializeUndo',
-          }),
-        ]);
-        if (snapRes.snapshot.byteLength > 0) {
-          const snapshotOpIds = new Set(knownOpIdsRef.current);
-          const saved = await saveSnapshot(
-            roomId,
-            snapRes.snapshot,
-            cryptoKeyRef.current,
-            undoRes.data,
-            snapshotOpIds,
-          );
-          if (saved) {
-            for (const id of snapshotOpIds) {
-              knownOpIdsRef.current.delete(id);
-            }
-          }
+      const session = persistenceRef.current;
+      if (!session) return;
+      await session.run(async () => {
+        const { recordId, shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
+        if (recordId >= 0) {
+          knownOpIdsRef.current.add(recordId);
         }
-      }
+        if (shouldCompact) {
+          session.scheduleSnapshot(compact);
+        }
+      });
     },
-    [callWorker, roomId],
+    [compact, roomId],
   );
 
   useEffect(() => {
@@ -257,6 +290,8 @@ export function App() {
       pendingRef.current.clear();
     };
 
+    const session = new PersistenceSession(setStorageWarning, enqueue);
+    persistenceRef.current = session;
     let cancelled = false;
 
     void enqueue(async () => {
@@ -268,31 +303,40 @@ export function App() {
           setRoomKeyStatus(status);
         }
         await callWorker({ type: 'init', clientId: identity.clientId });
-        const persisted = await loadRoomState(roomId, roomKey);
-        knownOpIdsRef.current = new Set(persisted.opIds);
-        if (!cancelled && persisted.decryptFailures > 0) {
-          setDecryptFailures((prev) => prev + persisted.decryptFailures);
-        }
-        if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
-          const isCompactSnap =
-            persisted.snapshot.byteLength >= 3 &&
-            persisted.snapshot[0] === 0x5a &&
-            persisted.snapshot[1] === 0x53 &&
-            persisted.snapshot[2] === 0x01;
-          if (isCompactSnap) {
-            await callWorker({ type: 'applyCompactSnapshot', snapshot: persisted.snapshot });
-          } else {
-            await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+        await session.run(async () => {
+          const persisted = await loadRoomState(roomId, roomKey);
+          knownOpIdsRef.current = new Set(persisted.opIds);
+          if (!cancelled && persisted.decryptFailures > 0) {
+            setDecryptFailures((prev) => prev + persisted.decryptFailures);
           }
-        }
-        for (const delta of persisted.deltas) {
-          if (delta.byteLength > 0) {
-            await callWorker({ type: 'applyDelta', delta });
+          if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
+            const isCompactSnap =
+              persisted.snapshot.byteLength >= 3 &&
+              persisted.snapshot[0] === 0x5a &&
+              persisted.snapshot[1] === 0x53 &&
+              persisted.snapshot[2] === 0x01;
+            if (isCompactSnap) {
+              const result = await callWorker<Extract<WorkerResponse, { type: 'applyCompactSnapshot' }>>({
+                type: 'applyCompactSnapshot', snapshot: persisted.snapshot,
+              });
+              if (!result.ok) throw new Error('Invalid local snapshot');
+            } else {
+              await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+            }
           }
-        }
-        if (persisted.undoState && persisted.undoState.byteLength > 0) {
-          await callWorker({ type: 'deserializeUndo', data: persisted.undoState });
-        }
+          for (const delta of persisted.deltas) {
+            if (delta.byteLength > 0) {
+              await callWorker({ type: 'applyDelta', delta });
+            }
+          }
+          if (persisted.undoState && persisted.undoState.byteLength > 0) {
+            const result = await callWorker<Extract<WorkerResponse, { type: 'deserializeUndo' }>>({
+              type: 'deserializeUndo', data: persisted.undoState,
+            });
+            if (!result.ok) throw new Error('Invalid local undo state');
+          }
+          if (persisted.decryptFailures > 0) throw new Error('Unreadable local data');
+        });
         const [textRes, statsRes, undoRes] = await Promise.all([
           callWorker<Extract<WorkerResponse, { type: 'getText' }>>({ type: 'getText' }),
           callWorker<Extract<WorkerResponse, { type: 'getStats' }>>({ type: 'getStats' }),
@@ -316,6 +360,8 @@ export function App() {
 
     return () => {
       cancelled = true;
+      session.close();
+      persistenceRef.current = null;
       worker.terminate();
       workerRef.current = null;
       for (const entry of pendingRef.current.values()) {
@@ -374,17 +420,28 @@ export function App() {
       },
       onPeersChange: (peers) => {
         setConnectedPeers(peers);
-        if (peers.length === 1 && peers[0] === 'ws-relay') {
-          return;
-        }
+
+        // The relay is a transport endpoint, not an editor peer.
+        // Always reconcile remote cursors against actual editor peers.
+        const activePeerIds = new Set(
+          peers.filter((peerId) => peerId !== 'ws-relay'),
+        );
+
         setRemoteCursorsMap((prev) => {
-          const activeSet = new Set(peers);
+          const survivingIds = Object.keys(prev).filter((id) =>
+            activePeerIds.has(id),
+          );
+
+          const colors = colorAssignments(survivingIds);
           const next: Record<string, RemotePeerCursor> = {};
-          for (const [id, cursor] of Object.entries(prev)) {
-            if (activeSet.has(id)) {
-              next[id] = cursor;
-            }
+
+          for (const id of survivingIds) {
+            next[id] = {
+              ...prev[id],
+              color: colors.get(id) ?? prev[id].color,
+            };
           }
+
           return next;
         });
       },
@@ -395,18 +452,29 @@ export function App() {
         if (!payload || typeof payload !== 'object') {
           return;
         }
-        const cursorVal = (payload as { cursor?: unknown }).cursor;
-        if (typeof cursorVal !== 'number' || !Number.isFinite(cursorVal)) {
-          return;
-        }
-        setRemoteCursorsMap((prev) => ({
-          ...prev,
-          [peerId]: {
+        const presence = payload as { cursor?: unknown; anchor?: unknown; head?: unknown };
+        const cursorVal = presence.cursor;
+        if (typeof cursorVal !== 'number' || !Number.isFinite(cursorVal)) return;
+        const anchor = typeof presence.anchor === 'number' && Number.isFinite(presence.anchor)
+          ? presence.anchor : cursorVal;
+        const head = typeof presence.head === 'number' && Number.isFinite(presence.head)
+          ? presence.head : cursorVal;
+        setRemoteCursorsMap((prev) => {
+          const peerIds = [...Object.keys(prev).filter((id) => id !== peerId), peerId];
+          const colors = colorAssignments(peerIds);
+          const next: Record<string, RemotePeerCursor> = {};
+          for (const [id, peer] of Object.entries(prev) as Array<[string, RemotePeerCursor]>) {
+            next[id] = { ...peer, color: colors.get(id) ?? peer.color };
+          }
+          next[peerId] = {
             peerId,
             cursor: cursorVal,
-            color: colorForPeer(peerId),
-          },
-        }));
+            anchor,
+            head,
+            color: colors.get(peerId) ?? colorForPeer(peerId),
+          };
+          return next;
+        });
       },
     });
 
@@ -448,11 +516,7 @@ export function App() {
               });
               if (delRes.delta.byteLength > 0) {
                 transportRef.current?.broadcastDelta(delRes.delta);
-                try {
-                  await persistAndCompact(delRes.delta);
-                } catch (err) {
-                  console.error('Failed to persist delete delta:', err);
-                }
+                await persistAndCompact(delRes.delta);
               }
             }
             if (change.inserted.length > 0) {
@@ -463,11 +527,7 @@ export function App() {
               });
               if (insRes.delta.byteLength > 0) {
                 transportRef.current?.broadcastDelta(insRes.delta);
-                try {
-                  await persistAndCompact(insRes.delta);
-                } catch (err) {
-                  console.error('Failed to persist insert delta:', err);
-                }
+                await persistAndCompact(insRes.delta);
               }
             }
             deltaOffset += change.inserted.length - delLen;
@@ -486,13 +546,38 @@ export function App() {
     [callWorker, enqueue, persistAndCompact, refreshStatsAndText],
   );
 
-  const handleCursorChange = useCallback((offset: number) => {
-    const now = performance.now();
-    if (now - lastCursorSentRef.current < 40) {
+  const handleCursorChange = useCallback((anchor: number, head: number) => {
+    // Keep the latest selection and use a trailing send. A pure leading throttle
+    // can drop the final selection when the user stops moving within 40ms.
+    pendingCursorRef.current = { anchor, head };
+    const sendLatest = () => {
+      cursorTimerRef.current = null;
+      const latest = pendingCursorRef.current;
+      if (!latest) return;
+      pendingCursorRef.current = null;
+      lastCursorSentRef.current = performance.now();
+      transportRef.current?.broadcastPresence({
+        cursor: latest.head,
+        anchor: latest.anchor,
+        head: latest.head,
+      });
+    };
+    const elapsed = performance.now() - lastCursorSentRef.current;
+    if (elapsed >= 40) {
+      if (cursorTimerRef.current !== null) {
+        clearTimeout(cursorTimerRef.current);
+        cursorTimerRef.current = null;
+      }
+      sendLatest();
       return;
     }
-    lastCursorSentRef.current = now;
-    transportRef.current?.broadcastPresence({ cursor: offset });
+    if (cursorTimerRef.current === null) {
+      cursorTimerRef.current = setTimeout(sendLatest, Math.max(0, 40 - elapsed));
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
   }, []);
 
   const handleCopyLink = useCallback(async () => {
@@ -610,6 +695,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {storageWarning && <div role="alert">{storageWarning}</div>}
 
       {copied && (
         <div className="room-link-toast" role="status" aria-live="polite">
