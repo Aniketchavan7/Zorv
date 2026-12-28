@@ -4,12 +4,12 @@ import {
   FRAME_DELTA,
   FRAME_STATE_VECTOR,
   P2PTransport,
-} from '../.test-dist/transport.js';
+} from '../.test-dist/net/transport.js';
 import {
   decryptFramePayload,
   encryptFramePayload,
   generateRoomKey,
-} from '../.test-dist/crypto.js';
+} from '../.test-dist/net/crypto.js';
 
 class FakeDataChannel {
   constructor(label) {
