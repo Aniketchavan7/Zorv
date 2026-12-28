@@ -24,7 +24,7 @@ interface EditorPaneProps {
   initialText: string;
   remotePeers: RemotePeerCursor[];
   onLocalChanges: (changes: LocalTextChange[]) => void;
-  onCursorChange: (offset: number) => void;
+  onCursorChange: (anchor: number, head: number) => void;
   onUndo?: () => void;
   onRedo?: () => void;
 }
@@ -75,8 +75,8 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
         },
       },
       {
-        setLocalCursor(offset) {
-          onCursorChangeRef.current(offset);
+        setLocalSelection(anchor, head) {
+          onCursorChangeRef.current(anchor, head);
         },
       },
     );
