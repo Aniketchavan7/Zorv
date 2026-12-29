@@ -132,7 +132,8 @@ export function MarkdownPreview({ text }: { text: string }) {
       !/^(#{1,4})\s+/.test(lines[i]) &&
       !lines[i].startsWith('> ') &&
       !/^[-*]\s+/.test(lines[i]) &&
-      !/^\d+\.\s+/.test(lines[i])
+      !/^\d+\.\s+/.test(lines[i]) &&
+      !/^(---|\*\*\*)$/.test(lines[i].trim())
     ) {
       paraLines.push(lines[i]);
       i += 1;
