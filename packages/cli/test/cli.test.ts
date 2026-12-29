@@ -145,3 +145,84 @@ test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('cli --read-only receives remote updates and writes to disk without broadcasting local edits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-readonly-'));
+  const filePath = join(dir, 'notes.md');
+  writeFileSync(filePath, 'hello', 'utf8');
+  const port = 40000 + Math.floor(Math.random() * 10000);
+
+  const child = spawn(process.execPath, [cliEntry, filePath, '--port', String(port), '--read-only'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    const shareUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      let stdout = '';
+      const timer = setTimeout(() => rejectUrl(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        const match = stdout.match(/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[^\s]+/);
+        if (match) {
+          clearTimeout(timer);
+          resolveUrl(match[0]);
+        }
+      });
+    });
+
+    const parsed = new URL(shareUrl);
+    const wsUrl = parsed.searchParams.get('ws')!;
+    const keyB64 = new URLSearchParams(parsed.hash.slice(1)).get('key')!;
+    const rawKey = Buffer.from(keyB64, 'base64url');
+    const key = await webcrypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+
+    const remoteDoc = await ZorvDoc.create(2n);
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+
+    const receivedTexts: string[] = [];
+    ws.on('message', async (raw) => {
+      const frame = new Uint8Array(raw as ArrayBuffer);
+      const tag = frame[0];
+      const plain = await decryptPayload(key, frame.subarray(1), tag);
+      if (!plain) return;
+      if (tag === 0x01) {
+        const svEnc = await encryptPayload(key, remoteDoc.getStateVector(), 0x01);
+        const svFrame = new Uint8Array(1 + svEnc.byteLength);
+        svFrame[0] = 0x01;
+        svFrame.set(svEnc, 1);
+        ws.send(svFrame);
+      } else if (tag === 0x02) {
+        remoteDoc.applyDelta(plain);
+        receivedTexts.push(remoteDoc.getText());
+      }
+    });
+
+    await waitFor(() => remoteDoc.getText() === 'hello', 'initial sync');
+
+    // Remote edit must still propagate to local disk
+    const delta = remoteDoc.insert(5, ' ro');
+    const encDelta = await encryptPayload(key, delta, 0x02);
+    const deltaFrame = new Uint8Array(1 + encDelta.byteLength);
+    deltaFrame[0] = 0x02;
+    deltaFrame.set(encDelta, 1);
+    ws.send(deltaFrame);
+
+    await waitFor(() => readFileSync(filePath, 'utf8') === 'hello ro', 'disk write in read-only mode');
+
+    // Local disk edit must NOT be broadcast back to remote peers
+    const countBeforeLocalEdit = receivedTexts.length;
+    writeFileSync(filePath, 'hello ro local-change', 'utf8');
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(remoteDoc.getText(), 'hello ro');
+    assert.equal(receivedTexts.length, countBeforeLocalEdit);
+
+    ws.close();
+    remoteDoc.destroy();
+  } finally {
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
+    child.kill('SIGTERM');
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
