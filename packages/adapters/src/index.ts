@@ -7,3 +7,8 @@ export interface PersistenceAdapter {
 
 export { SqlitePersistenceAdapter, type SqliteDatabaseLike, type SqliteStatementLike } from './sqlite.js';
 export { RedisPersistenceAdapter, type RedisClientLike } from './redis.js';
+export {
+  PostgresPersistenceAdapter,
+  type PostgresClientLike,
+  type PostgresQueryResultLike,
+} from './postgres.js';
