@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getOrCreateRoomKeyStateFromHash, type RoomKeyStatus } from '../net/crypto';
 import { P2PTransport, type TrafficEvent, type TransportMode } from '../net/transport';
 import type { DocStats, WorkerRequest, WorkerResponse } from '../worker/crdt.worker';
@@ -6,6 +6,7 @@ import { appendDelta, loadRoomState, PersistenceSession, saveSnapshot } from '..
 import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePeerCursor } from './EditorPane';
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
+import { getCurrentTheme, saveTheme, type Theme } from './theme';
 
 const PEER_COLORS = [
   '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
@@ -38,6 +39,17 @@ function getOrCreateRoomId(): string {
   url.searchParams.set('room', generated);
   window.history.replaceState(null, '', url.toString());
   return generated;
+}
+
+function downloadDocument(roomId: string, text: string, extension: 'md' | 'txt'): void {
+  const type = extension === 'md' ? 'text/markdown' : 'text/plain';
+  const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+  const link = document.createElement('a');
+  link.href = url;
+  // The browser replaces characters that are not allowed in file names.
+  link.download = `${roomId}.${extension}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url));
 }
 
 function generateIdentity(): { clientId: string; peerId: string } {
@@ -133,6 +145,7 @@ export function App() {
   const [showPreview, setShowPreview] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [theme, setTheme] = useState<Theme>(getCurrentTheme);
 
   const [transportMode, setTransportMode] = useState<TransportMode>(initialTransport.mode);
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -589,6 +602,17 @@ export function App() {
       setCopied(false);
     }
   }, []);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const nextTheme: Theme = theme === 'dark' ? 'light' : 'dark';
+  const handleToggleTheme = () => {
+    saveTheme(nextTheme);
+    setTheme(nextTheme);
+  };
+
   const handleToggleOffline = useCallback(() => {
     setOffline((prev) => {
       const next = !prev;
@@ -658,6 +682,19 @@ export function App() {
           <button type="button" className="btn" aria-label="Copy room link" title="Copy room link" onClick={() => void handleCopyLink()}>
             {copied ? 'Copied!' : 'Copy Room Link'}
           </button>
+          <div>
+            <button type="button" className="btn" disabled={!ready} aria-label="Export" title="Download the document" popoverTarget="export-menu">
+              Export ▾
+            </button>
+            <div id="export-menu" className="export-menu" popover="auto">
+              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'md')}>
+                Markdown (.md)
+              </button>
+              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'txt')}>
+                Plain text (.txt)
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="topbar-right">
@@ -701,6 +738,15 @@ export function App() {
           >
             Inspector
           </button>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`Switch to ${nextTheme} theme`}
+            title={`Switch to ${nextTheme} theme`}
+            onClick={handleToggleTheme}
+          >
+            {nextTheme === 'light' ? 'Light' : 'Dark'}
+          </button>
         </div>
       </header>
 
@@ -717,6 +763,7 @@ export function App() {
           {ready ? (
             <EditorPane
               ref={editorRef}
+              theme={theme}
               initialText={initialText}
               remotePeers={remotePeers}
               onLocalChanges={handleLocalChanges}

@@ -130,6 +130,7 @@ function parseArgs(argv: string[]): {
   port: number;
   relayUrl?: string;
   noColor: boolean;
+  readOnly: boolean;
 } {
   let filePath = '';
   let baseUrl = 'http://localhost:5173';
@@ -137,6 +138,7 @@ function parseArgs(argv: string[]): {
   let port = 8080;
   let relayUrl: string | undefined;
   let noColor = false;
+  let readOnly = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -153,6 +155,8 @@ function parseArgs(argv: string[]): {
       relayUrl = argv[++i];
     } else if (arg === '--no-color') {
       noColor = true;
+    } else if (arg === '--read-only') {
+      readOnly = true;
     } else if (!arg.startsWith('-')) {
       filePath = arg;
     }
@@ -170,6 +174,15 @@ async function main(): Promise<void> {
   const { filePath, baseUrl, host, port, relayUrl, noColor } = parseArgs(process.argv.slice(2));
   const colorEnabled = !noColor && !process.env.NO_COLOR;
   const paint = (code: string, text: string): string => (colorEnabled ? `\x1b[${code}m${text}\x1b[0m` : text);
+    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--read-only]');
+    process.exit(1);
+  }
+
+  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl, readOnly };
+}
+
+async function main(): Promise<void> {
+  const { filePath, baseUrl, host, port, relayUrl, readOnly } = parseArgs(process.argv.slice(2));
 
   if (!existsSync(filePath)) {
     writeFileSync(filePath, '', 'utf8');
@@ -223,6 +236,9 @@ async function main(): Promise<void> {
   }
 
   async function syncFromDisk(): Promise<void> {
+    if (readOnly) {
+      return;
+    }
     let diskText: string;
     try {
       diskText = readFileSync(filePath, 'utf8');
@@ -315,7 +331,9 @@ async function main(): Promise<void> {
             if (!plain) {
               return;
             }
-            await syncFromDisk();
+            if (!readOnly) {
+              await syncFromDisk();
+            }
             const integrated = doc.applyDelta(plain);
             if (integrated > 0) {
               const nextText = doc.getText();
@@ -334,27 +352,34 @@ async function main(): Promise<void> {
   });
 
   const targetName = basename(filePath);
-  const watcher = watch(dirname(filePath), (_eventType, filename) => {
-    if (filename && filename.toString() !== targetName) {
-      return;
-    }
-    if (debounceTimer !== null) {
-      clearTimeout(debounceTimer);
-    }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      void syncFromDisk().catch((err) => {
-        console.error('Failed to sync file changes:', err);
+  const watcher = readOnly
+    ? null
+    : watch(dirname(filePath), (_eventType, filename) => {
+        if (filename && filename.toString() !== targetName) {
+          return;
+        }
+        if (debounceTimer !== null) {
+          clearTimeout(debounceTimer);
+        }
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          void syncFromDisk().catch((err) => {
+            console.error('Failed to sync file changes:', err);
+          });
+        }, 80);
       });
-    }, 80);
-  });
-  watcher.on('error', (err) => {
+  watcher?.on('error', (err) => {
     console.error('File watcher error:', err);
   });
 
   console.log('');
   console.log(paint('1', `Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`));
   console.log(`WebSocket sync server listening on ${paint('36', `ws://${host}:${actualPort}`)}`);
+  console.log(`Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`);
+  if (readOnly) {
+    console.log('Read-only mode enabled: remote updates write to disk, local edits are not broadcast.');
+  }
+  console.log(`WebSocket sync server listening on ws://${host}:${actualPort}`);
   if (relayUrl) {
     console.log(`Remote relay URL: ${paint('36', relayUrl)}`);
   } else {
@@ -371,7 +396,7 @@ async function main(): Promise<void> {
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
     }
-    watcher.close();
+    watcher?.close();
     wss.close();
     doc.destroy();
     process.exit(0);
