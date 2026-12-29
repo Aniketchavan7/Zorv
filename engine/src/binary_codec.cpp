@@ -329,7 +329,7 @@ struct GroupSpan {
     size_t end = 0;
 };
 
-bool apply_legacy_delta(YataDoc& doc, std::span<const uint8_t> data) {
+bool apply_legacy_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) {
     uint64_t insert_count = 0;
     if (!read_varint_u64(data, insert_count)) {
         return false;
@@ -370,20 +370,28 @@ bool apply_legacy_delta(YataDoc& doc, std::span<const uint8_t> data) {
         return false;
     }
 
+    uint32_t integrated = 0;
     for (const auto& op : inserts) {
-        doc.integrate(op);
+        if (doc.integrate(op)) {
+            ++integrated;
+        }
     }
     for (const auto& del : deletes) {
         Operation op;
         op.kind = Operation::Kind::Delete;
         op.id = del.id;
         op.delete_len = del.delete_len;
-        doc.integrate(op);
+        if (doc.integrate(op)) {
+            ++integrated;
+        }
+    }
+    if (integrated_count != nullptr) {
+        *integrated_count = integrated;
     }
     return true;
 }
 
-bool apply_compact_delta(YataDoc& doc, std::span<const uint8_t> data) {
+bool apply_compact_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) {
     if (!read_container_header(data, ContainerTag::DocDelta)) {
         return false;
     }
@@ -563,15 +571,23 @@ bool apply_compact_delta(YataDoc& doc, std::span<const uint8_t> data) {
         return false;
     }
 
+    uint32_t integrated = 0;
     for (const auto& op : inserts) {
-        doc.integrate(op);
+        if (doc.integrate(op)) {
+            ++integrated;
+        }
     }
     for (const auto& del : deletes) {
         Operation op;
         op.kind = Operation::Kind::Delete;
         op.id = del.id;
         op.delete_len = del.delete_len;
-        doc.integrate(op);
+        if (doc.integrate(op)) {
+            ++integrated;
+        }
+    }
+    if (integrated_count != nullptr) {
+        *integrated_count = integrated;
     }
     return true;
 }
@@ -727,13 +743,13 @@ std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_
     return out;
 }
 
-bool apply_delta(YataDoc& doc, std::span<const uint8_t> data) {
+bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) {
     if (data.size() >= 2 &&
         data[0] == kCodecVersion &&
         data[1] == static_cast<uint8_t>(ContainerTag::DocDelta)) {
-        return apply_compact_delta(doc, data);
+        return apply_compact_delta(doc, data, integrated_count);
     }
-    return apply_legacy_delta(doc, data);
+    return apply_legacy_delta(doc, data, integrated_count);
 }
 
 std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
