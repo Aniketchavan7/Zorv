@@ -65,6 +65,61 @@ function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<
   });
 }
 
+async function captureBanner(
+  extraArgs: string[],
+  envOverrides: Record<string, string | undefined> = {},
+): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-color-test-'));
+  const filePath = join(dir, 'notes.md');
+  writeFileSync(filePath, 'hello', 'utf8');
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+  const child = spawn(process.execPath, [cliEntry, filePath, '--port', '0', ...extraArgs], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  });
+
+  try {
+    return await new Promise<string>((resolveOut, rejectOut) => {
+      let stdout = '';
+      const timer = setTimeout(() => rejectOut(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        if (/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[^\s]+/.test(stdout)) {
+          clearTimeout(timer);
+          resolveOut(stdout);
+        }
+      });
+    });
+  } finally {
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
+    child.kill('SIGTERM');
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('cli disables ANSI output with --no-color and NO_COLOR', async () => {
+  const byFlag = await captureBanner(['--no-color'], { NO_COLOR: undefined });
+  assert.ok(byFlag.includes('Shareable E2EE Room URL'));
+  assert.ok(!byFlag.includes('\x1b['));
+
+  const byEnv = await captureBanner([], { NO_COLOR: '1' });
+  assert.ok(!byEnv.includes('\x1b['));
+
+  const colored = await captureBanner([], { NO_COLOR: undefined });
+  assert.ok(colored.includes('\x1b['));
+
+  const emptyEnv = await captureBanner([], { NO_COLOR: '' });
+  assert.ok(emptyEnv.includes('\x1b['));
+});
+
 test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches local edits without echo loop', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-test-'));
   const filePath = join(dir, 'notes.md');
