@@ -37,6 +37,7 @@ test('two-tab BroadcastChannel collab, offline divergence, per-peer undo, and en
   await tab2.keyboard.type(' Zorv');
   await expect.poll(() => getDocText(tab1)).toBe('Hello Zorv');
   await expect.poll(() => getDocText(tab2)).toBe('Hello Zorv');
+  await expect(tab1.locator('.status-bar')).toContainText('Words: 2, Characters: 10');
 
   await tab1.getByRole('button', { name: 'Simulate Offline' }).click();
   await expect(tab1.getByRole('button', { name: 'Go Online' })).toBeVisible();

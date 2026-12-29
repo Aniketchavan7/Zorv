@@ -12,6 +12,7 @@ import {
   type LocalTextChange,
   type RemotePeerCursor,
 } from '@zorv/codemirror';
+import { statusBar } from './statusBar';
 
 export type { LocalTextChange, RemotePeerCursor };
 
@@ -118,6 +119,7 @@ export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function
         oneDark,
         collab,
         EditorView.lineWrapping,
+        statusBar,
       ],
     });
 
