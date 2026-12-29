@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getOrCreateRoomKeyStateFromHash, type RoomKeyStatus } from '../net/crypto';
 import { P2PTransport, type TrafficEvent, type TransportMode } from '../net/transport';
 import type { DocStats, WorkerRequest, WorkerResponse } from '../worker/crdt.worker';
@@ -6,6 +6,7 @@ import { appendDelta, loadRoomState, PersistenceSession, saveSnapshot } from '..
 import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePeerCursor } from './EditorPane';
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
+import { getCurrentTheme, saveTheme, type Theme } from './theme';
 
 const PEER_COLORS = [
   '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
@@ -133,6 +134,7 @@ export function App() {
   const [showPreview, setShowPreview] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [theme, setTheme] = useState<Theme>(getCurrentTheme);
 
   const [transportMode, setTransportMode] = useState<TransportMode>(initialTransport.mode);
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -589,6 +591,17 @@ export function App() {
       setCopied(false);
     }
   }, []);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const nextTheme: Theme = theme === 'dark' ? 'light' : 'dark';
+  const handleToggleTheme = () => {
+    saveTheme(nextTheme);
+    setTheme(nextTheme);
+  };
+
   const handleToggleOffline = useCallback(() => {
     setOffline((prev) => {
       const next = !prev;
@@ -701,6 +714,15 @@ export function App() {
           >
             Inspector
           </button>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`Switch to ${nextTheme} theme`}
+            title={`Switch to ${nextTheme} theme`}
+            onClick={handleToggleTheme}
+          >
+            {nextTheme === 'light' ? 'Light' : 'Dark'}
+          </button>
         </div>
       </header>
 
@@ -717,6 +739,7 @@ export function App() {
           {ready ? (
             <EditorPane
               ref={editorRef}
+              theme={theme}
               initialText={initialText}
               remotePeers={remotePeers}
               onLocalChanges={handleLocalChanges}
