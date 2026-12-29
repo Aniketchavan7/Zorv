@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { getOrCreateRoomKeyStateFromHash, type RoomKeyStatus } from '../net/crypto';
 import { P2PTransport, type TrafficEvent, type TransportMode } from '../net/transport';
 import type { DocStats, WorkerRequest, WorkerResponse } from '../worker/crdt.worker';
-import { appendDelta, loadRoomState, PersistenceSession, saveSnapshot } from '../worker/persistence';
+import { appendDelta, clearRoom, listRooms, loadRoomState, PersistenceSession, saveSnapshot } from '../worker/persistence';
 import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePeerCursor } from './EditorPane';
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -135,7 +135,47 @@ function readInitialTransportConfig(): { mode: TransportMode; wsRelayUrl?: strin
 }
 
 export function App() {
-  const [roomId] = useState<string>(() => getOrCreateRoomId());
+  const [roomId, setRoomId] = useState<string>(() => getOrCreateRoomId());
+  const [rooms, setRooms] = useState<string[]>([]);
+  const [showDocsDrawer, setShowDocsDrawer] = useState(false);
+
+  const refreshRooms = useCallback(async () => {
+    try {
+      const stored = await listRooms();
+      setRooms(stored.includes(roomId) ? stored : [roomId, ...stored]);
+    } catch {
+      setRooms((prev) => (prev.includes(roomId) ? prev : [roomId, ...prev]));
+    }
+  }, [roomId]);
+
+  useEffect(() => {
+    void refreshRooms();
+  }, [refreshRooms]);
+
+  const switchRoom = useCallback((nextRoomId: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', nextRoomId);
+    window.history.replaceState(null, '', url.toString());
+    setRoomId(nextRoomId);
+    setShowDocsDrawer(false);
+  }, []);
+
+  const createNewDocument = useCallback(() => {
+    switchRoom(generateRoomId());
+  }, [switchRoom]);
+
+  const deleteDocument = useCallback(async (targetRoomId: string) => {
+    try {
+      await clearRoom(targetRoomId);
+    } catch {
+      // Ignore IndexedDB errors when clearing a room
+    }
+    const remaining = rooms.filter((r) => r !== targetRoomId);
+    setRooms(remaining);
+    if (targetRoomId === roomId) {
+      switchRoom(remaining[0] ?? generateRoomId());
+    }
+  }, [roomId, rooms, switchRoom]);
   const initialTransport = useMemo(() => readInitialTransportConfig(), []);
   const identity = useMemo(() => generateIdentity(), []);
 
@@ -679,6 +719,49 @@ export function App() {
             <span>room</span>
             <strong>{roomId}</strong>
           </div>
+          <button
+            type="button"
+            className="btn"
+            aria-label="Documents"
+            title="Switch or manage local documents"
+            onClick={() => {
+              void refreshRooms();
+              setShowDocsDrawer((prev) => !prev);
+            }}
+          >
+            Docs ({rooms.length})
+          </button>
+          {showDocsDrawer && (
+            <div className="docs-drawer" role="region" aria-label="Local documents">
+              <div className="docs-drawer-header">
+                <strong>Local Documents</strong>
+                <button type="button" className="btn" onClick={createNewDocument}>
+                  + New
+                </button>
+              </div>
+              <ul className="docs-drawer-list">
+                {rooms.map((id) => (
+                  <li key={id} className="docs-drawer-item">
+                    <button
+                      type="button"
+                      className={id === roomId ? 'btn btn-active' : 'btn'}
+                      onClick={() => switchRoom(id)}
+                    >
+                      {id}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-label={`Delete ${id}`}
+                      onClick={() => void deleteDocument(id)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <button type="button" className="btn" aria-label="Copy room link" title="Copy room link" onClick={() => void handleCopyLink()}>
             {copied ? 'Copied!' : 'Copy Room Link'}
           </button>
