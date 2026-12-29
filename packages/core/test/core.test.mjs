@@ -239,3 +239,113 @@ test('ZorvDoc binary state vector delta sync converges across peers', async () =
   p2.destroy();
   p3.destroy();
 });
+
+test('ZorvDoc randomized multi-peer concurrent edits, out-of-order delivery, and duplicate deltas converge', async () => {
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function next() {
+      a |= 0;
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  for (const seed of [101, 2027, 4242]) {
+    const rng = mulberry32(seed);
+    const peers = await Promise.all([
+      ZorvDoc.create(1n),
+      ZorvDoc.create(2n),
+      ZorvDoc.create(3n),
+      ZorvDoc.create(4n),
+    ]);
+    const alphabet = ['a', 'b', 'c', 'é', ' ', '\n', '😀'];
+    const pendingByTarget = [[], [], [], []];
+
+    try {
+      for (let step = 0; step < 80; step += 1) {
+        const idx = Math.floor(rng() * peers.length);
+        const doc = peers[idx];
+        const current = doc.getText();
+        let delta;
+        if (current.length === 0 || rng() < 0.68) {
+          const pos = Math.floor(rng() * (current.length + 1));
+          // Avoid splitting a UTF-16 surrogate pair
+          const safePos =
+            pos > 0 &&
+            pos < current.length &&
+            current.charCodeAt(pos - 1) >= 0xd800 &&
+            current.charCodeAt(pos - 1) <= 0xdbff
+              ? pos - 1
+              : pos;
+          const ch = alphabet[Math.floor(rng() * alphabet.length)];
+          delta = doc.insert(safePos, ch);
+        } else {
+          const pos = Math.floor(rng() * current.length);
+          const safePos =
+            pos > 0 &&
+            current.charCodeAt(pos - 1) >= 0xd800 &&
+            current.charCodeAt(pos - 1) <= 0xdbff
+              ? pos - 1
+              : pos;
+          const isHigh =
+            current.charCodeAt(safePos) >= 0xd800 && current.charCodeAt(safePos) <= 0xdbff;
+          const len = isHigh ? 2 : 1;
+          delta = doc.delete(safePos, Math.min(len, current.length - safePos));
+        }
+
+        for (let target = 0; target < peers.length; target += 1) {
+          if (target !== idx) {
+            pendingByTarget[target].push(delta);
+          }
+        }
+
+        // Periodically deliver a random subset out-of-order, sometimes duplicated
+        if (rng() < 0.45) {
+          const receiver = Math.floor(rng() * peers.length);
+          const queue = pendingByTarget[receiver];
+          if (queue.length > 0) {
+            const pick = Math.floor(rng() * queue.length);
+            const [d] = queue.splice(pick, 1);
+            peers[receiver].applyDelta(d);
+            if (rng() < 0.35) {
+              assert.equal(peers[receiver].applyDelta(d), 0);
+            }
+          }
+        }
+      }
+
+      // Flush remaining deltas in reverse/shuffled order and verify idempotency
+      for (let target = 0; target < peers.length; target += 1) {
+        const queue = pendingByTarget[target];
+        for (let i = queue.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rng() * (i + 1));
+          [queue[i], queue[j]] = [queue[j], queue[i]];
+        }
+        for (const d of queue) {
+          peers[target].applyDelta(d);
+          assert.equal(peers[target].applyDelta(d), 0);
+        }
+      }
+
+      // Final full state-vector catch-up guarantees convergence
+      for (let i = 0; i < peers.length; i += 1) {
+        for (let j = 0; j < peers.length; j += 1) {
+          if (i !== j) {
+            peers[j].applyDelta(peers[i].encodeDelta(peers[j].getStateVector()));
+          }
+        }
+      }
+
+      const expected = peers[0].getText();
+      for (const peer of peers) {
+        assert.equal(peer.getText(), expected);
+      }
+    } finally {
+      for (const peer of peers) {
+        peer.destroy();
+      }
+    }
+  }
+});
