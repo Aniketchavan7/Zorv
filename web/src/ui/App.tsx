@@ -40,6 +40,17 @@ function getOrCreateRoomId(): string {
   return generated;
 }
 
+function downloadDocument(roomId: string, text: string, extension: 'md' | 'txt'): void {
+  const type = extension === 'md' ? 'text/markdown' : 'text/plain';
+  const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+  const link = document.createElement('a');
+  link.href = url;
+  // The browser replaces characters that are not allowed in file names.
+  link.download = `${roomId}.${extension}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url));
+}
+
 function generateIdentity(): { clientId: string; peerId: string } {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
@@ -658,6 +669,19 @@ export function App() {
           <button type="button" className="btn" aria-label="Copy room link" title="Copy room link" onClick={() => void handleCopyLink()}>
             {copied ? 'Copied!' : 'Copy Room Link'}
           </button>
+          <div>
+            <button type="button" className="btn" disabled={!ready} aria-label="Export" title="Download the document" popoverTarget="export-menu">
+              Export ▾
+            </button>
+            <div id="export-menu" className="export-menu" popover="auto">
+              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'md')}>
+                Markdown (.md)
+              </button>
+              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'txt')}>
+                Plain text (.txt)
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="topbar-right">
