@@ -1330,6 +1330,124 @@ void test_zorv_list_50k_stress(TestRunner& tr) {
     CHECK(tr, ms < 2000);
 }
 
+void test_incremental_delta_compactness_and_roundtrip(TestRunner& tr) {
+    constexpr uint64_t kClientA = 0xA1B2C3D4E5F60001ULL;
+    constexpr uint64_t kClientB = 0xA1B2C3D4E5F60002ULL;
+    constexpr uint64_t kClientC = 0xA1B2C3D4E5F60003ULL;
+
+    YataDoc a(kClientA);
+    YataDoc b(kClientB);
+    YataDoc c(kClientC);
+
+    for (size_t i = 0; i < 200; ++i) {
+        a.local_insert(a.get_stats().active_chars, "a");
+        if (i % 5 == 0) {
+            a.local_insert(0, "p");
+        }
+    }
+    auto full_a = crdt::codec::encode_delta(a, StateVector{});
+    CHECK(tr, full_a.size() >= 2);
+    CHECK(tr, full_a[0] == crdt::codec::kCodecVersion);
+    CHECK(tr, full_a[1] == static_cast<uint8_t>(crdt::codec::ContainerTag::DocDelta));
+
+    std::vector<Operation> missing = a.collect_missing_inserts(StateVector{});
+    size_t legacy_bytes = 2;
+    for (const auto& op : missing) {
+        legacy_bytes += crdt::codec::encode_operation(op).size();
+    }
+    CHECK(tr, full_a.size() < legacy_bytes);
+
+    CHECK(tr, crdt::codec::apply_delta(b, full_a));
+    CHECK(tr, b.get_text() == a.get_text());
+    CHECK(tr, b.get_state_vector() == a.get_state_vector());
+
+    for (size_t i = 0; i < 40; ++i) {
+        a.local_insert(a.get_stats().active_chars / 2, "x");
+    }
+    a.local_delete(10, 15);
+    a.local_delete(40, 12);
+
+    auto inc_ab = crdt::codec::encode_delta(a, b.get_state_vector());
+    CHECK(tr, inc_ab.size() < full_a.size());
+    CHECK(tr, crdt::codec::apply_delta(b, inc_ab));
+    CHECK(tr, b.get_text() == a.get_text());
+    CHECK(tr, b.get_state_vector() == a.get_state_vector());
+
+    std::mt19937_64 rng(0xDE17A84ULL);
+    for (size_t round = 0; round < 30; ++round) {
+        for (YataDoc* d : {&a, &b, &c}) {
+            size_t len = d->get_stats().active_chars;
+            if (len == 0 || (rng() % 100) < 75) {
+                size_t pos = len == 0 ? 0 : static_cast<size_t>(rng() % (len + 1));
+                std::string s(1 + static_cast<size_t>(rng() % 4), static_cast<char>('a' + static_cast<int>(rng() % 26)));
+                d->local_insert(pos, s);
+            } else {
+                size_t pos = static_cast<size_t>(rng() % len);
+                size_t del_len = 1 + static_cast<size_t>(rng() % std::min<size_t>(4, len - pos));
+                d->local_delete(pos, del_len);
+            }
+        }
+        auto d_ab = crdt::codec::encode_delta(a, b.get_state_vector());
+        auto d_bc = crdt::codec::encode_delta(b, c.get_state_vector());
+        auto d_ca = crdt::codec::encode_delta(c, a.get_state_vector());
+        CHECK(tr, crdt::codec::apply_delta(b, d_ab));
+        CHECK(tr, crdt::codec::apply_delta(c, d_bc));
+        CHECK(tr, crdt::codec::apply_delta(a, d_ca));
+    }
+
+    auto sync = [&](YataDoc& src, YataDoc& dst) {
+        auto d = crdt::codec::encode_delta(src, dst.get_state_vector());
+        CHECK(tr, crdt::codec::apply_delta(dst, d));
+        CHECK(tr, crdt::codec::apply_delta(dst, d));
+    };
+    sync(a, b);
+    sync(b, c);
+    sync(c, a);
+    sync(a, b);
+
+    CHECK(tr, a.get_text() == b.get_text());
+    CHECK(tr, b.get_text() == c.get_text());
+    CHECK(tr, a.get_state_vector() == b.get_state_vector());
+    CHECK(tr, b.get_state_vector() == c.get_state_vector());
+    CHECK(tr, a.get_stats().pending_ops == 0);
+    CHECK(tr, b.get_stats().pending_ops == 0);
+    CHECK(tr, c.get_stats().pending_ops == 0);
+}
+
+void test_incremental_delta_malformed_fuzz(TestRunner& tr) {
+    YataDoc baseline(1);
+    baseline.local_insert(0, "seed");
+    const std::string seed_text = baseline.get_text();
+
+    auto check_rejected = [&](const std::vector<uint8_t>& bad) {
+        YataDoc doc(2);
+        doc.local_insert(0, "seed");
+        CHECK(tr, !crdt::codec::apply_delta(doc, bad));
+        CHECK(tr, doc.get_text() == seed_text);
+    };
+
+    check_rejected({0x01, 0x01});
+    check_rejected({0x01, 0x01, 0x02, 0x05, 0x00, 0x00, 0x00});
+    check_rejected({0x01, 0x01, 0x01, 0x05, 0x01, 0x01, 0x01, 0x00, 0x00, 0x01, 'a', 0x00});
+    check_rejected({0x01, 0x01, 0x01, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00});
+    check_rejected({0x01, 0x01, 0x01, 0x05, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 'a', 0x00});
+    check_rejected({0x01, 0x01, 0x01, 0x05, 0x01, 0x00, 0x01, 0x00, 0x30, 0x01, 'a', 0x00});
+    check_rejected({0x01, 0x01, 0x01, 0x05, 0x01, 0x00, 0x01, 0x00, 0x40, 0x01, 'a', 0x00});
+    check_rejected({0x01, 0x01, 0x00, 0x00, 0x00, 0xFF});
+
+    YataDoc src(42);
+    src.local_insert(0, "hello world");
+    src.local_delete(5, 6);
+    auto valid = crdt::codec::encode_delta(src, StateVector{});
+    for (size_t cut = 0; cut < valid.size(); ++cut) {
+        std::vector<uint8_t> prefix(valid.begin(), valid.begin() + static_cast<ptrdiff_t>(cut));
+        check_rejected(prefix);
+    }
+    auto trailing = valid;
+    trailing.push_back(0x00);
+    check_rejected(trailing);
+}
+
 }
 
 int main() {
@@ -1356,6 +1474,8 @@ int main() {
     tr.run("fuzz_undo_and_list_convergence", [&] { test_fuzz_undo_and_list_convergence(tr); });
     tr.run("undo_redo_binary_merge_fuzz", [&] { test_undo_redo_binary_merge_fuzz(tr); });
     tr.run("zorv_list_50k_stress", [&] { test_zorv_list_50k_stress(tr); });
+    tr.run("incremental_delta_compactness_and_roundtrip", [&] { test_incremental_delta_compactness_and_roundtrip(tr); });
+    tr.run("incremental_delta_malformed_fuzz", [&] { test_incremental_delta_malformed_fuzz(tr); });
 
     auto end = std::chrono::steady_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
