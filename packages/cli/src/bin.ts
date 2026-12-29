@@ -129,12 +129,14 @@ function parseArgs(argv: string[]): {
   host: string;
   port: number;
   relayUrl?: string;
+  readOnly: boolean;
 } {
   let filePath = '';
   let baseUrl = 'http://localhost:5173';
   let host = '127.0.0.1';
   let port = 8080;
   let relayUrl: string | undefined;
+  let readOnly = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -149,21 +151,23 @@ function parseArgs(argv: string[]): {
       }
     } else if (arg === '--relay' && argv[i + 1]) {
       relayUrl = argv[++i];
+    } else if (arg === '--read-only') {
+      readOnly = true;
     } else if (!arg.startsWith('-')) {
       filePath = arg;
     }
   }
 
   if (!filePath) {
-    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>]');
+    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--read-only]');
     process.exit(1);
   }
 
-  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl };
+  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl, readOnly };
 }
 
 async function main(): Promise<void> {
-  const { filePath, baseUrl, host, port, relayUrl } = parseArgs(process.argv.slice(2));
+  const { filePath, baseUrl, host, port, relayUrl, readOnly } = parseArgs(process.argv.slice(2));
 
   if (!existsSync(filePath)) {
     writeFileSync(filePath, '', 'utf8');
@@ -217,6 +221,9 @@ async function main(): Promise<void> {
   }
 
   async function syncFromDisk(): Promise<void> {
+    if (readOnly) {
+      return;
+    }
     let diskText: string;
     try {
       diskText = readFileSync(filePath, 'utf8');
@@ -309,7 +316,9 @@ async function main(): Promise<void> {
             if (!plain) {
               return;
             }
-            await syncFromDisk();
+            if (!readOnly) {
+              await syncFromDisk();
+            }
             const integrated = doc.applyDelta(plain);
             if (integrated > 0) {
               const nextText = doc.getText();
@@ -328,26 +337,31 @@ async function main(): Promise<void> {
   });
 
   const targetName = basename(filePath);
-  const watcher = watch(dirname(filePath), (_eventType, filename) => {
-    if (filename && filename.toString() !== targetName) {
-      return;
-    }
-    if (debounceTimer !== null) {
-      clearTimeout(debounceTimer);
-    }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      void syncFromDisk().catch((err) => {
-        console.error('Failed to sync file changes:', err);
+  const watcher = readOnly
+    ? null
+    : watch(dirname(filePath), (_eventType, filename) => {
+        if (filename && filename.toString() !== targetName) {
+          return;
+        }
+        if (debounceTimer !== null) {
+          clearTimeout(debounceTimer);
+        }
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          void syncFromDisk().catch((err) => {
+            console.error('Failed to sync file changes:', err);
+          });
+        }, 80);
       });
-    }, 80);
-  });
-  watcher.on('error', (err) => {
+  watcher?.on('error', (err) => {
     console.error('File watcher error:', err);
   });
 
   console.log('');
   console.log(`Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`);
+  if (readOnly) {
+    console.log('Read-only mode enabled: remote updates write to disk, local edits are not broadcast.');
+  }
   console.log(`WebSocket sync server listening on ws://${host}:${actualPort}`);
   if (relayUrl) {
     console.log(`Remote relay URL: ${relayUrl}`);
@@ -365,7 +379,7 @@ async function main(): Promise<void> {
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
     }
-    watcher.close();
+    watcher?.close();
     wss.close();
     doc.destroy();
     process.exit(0);
