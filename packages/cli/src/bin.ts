@@ -129,12 +129,14 @@ function parseArgs(argv: string[]): {
   host: string;
   port: number;
   relayUrl?: string;
+  noColor: boolean;
 } {
   let filePath = '';
   let baseUrl = 'http://localhost:5173';
   let host = '127.0.0.1';
   let port = 8080;
   let relayUrl: string | undefined;
+  let noColor = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -149,21 +151,25 @@ function parseArgs(argv: string[]): {
       }
     } else if (arg === '--relay' && argv[i + 1]) {
       relayUrl = argv[++i];
+    } else if (arg === '--no-color') {
+      noColor = true;
     } else if (!arg.startsWith('-')) {
       filePath = arg;
     }
   }
 
   if (!filePath) {
-    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>]');
+    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--no-color]');
     process.exit(1);
   }
 
-  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl };
+  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl, noColor };
 }
 
 async function main(): Promise<void> {
-  const { filePath, baseUrl, host, port, relayUrl } = parseArgs(process.argv.slice(2));
+  const { filePath, baseUrl, host, port, relayUrl, noColor } = parseArgs(process.argv.slice(2));
+  const colorEnabled = !noColor && !process.env.NO_COLOR;
+  const paint = (code: string, text: string): string => (colorEnabled ? `\x1b[${code}m${text}\x1b[0m` : text);
 
   if (!existsSync(filePath)) {
     writeFileSync(filePath, '', 'utf8');
@@ -347,17 +353,17 @@ async function main(): Promise<void> {
   });
 
   console.log('');
-  console.log(`Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`);
-  console.log(`WebSocket sync server listening on ws://${host}:${actualPort}`);
+  console.log(paint('1', `Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`));
+  console.log(`WebSocket sync server listening on ${paint('36', `ws://${host}:${actualPort}`)}`);
   if (relayUrl) {
-    console.log(`Remote relay URL: ${relayUrl}`);
+    console.log(`Remote relay URL: ${paint('36', relayUrl)}`);
   } else {
     console.log('For remote teammates, expose this port via Cloudflare Tunnel:');
     console.log(`  cloudflared tunnel --url http://localhost:${actualPort}`);
   }
   console.log('');
   console.log('Shareable E2EE Room URL (copy & open in any browser):');
-  console.log(`  ${shareUrl}`);
+  console.log(`  ${paint('36', shareUrl)}`);
   console.log('');
   console.log('Press Ctrl+C to stop.');
 
