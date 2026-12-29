@@ -94,6 +94,61 @@ test('signaling server health, origin allowlist, room/signal relay, peer-left, a
   }
 });
 
+test('GET /metrics reports room membership and counts only relayed signals', async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: { ...process.env, PORT: String(port) },
+  });
+
+  async function checkMetrics(rooms: number, peers: number, relayed: number) {
+    const res = await fetch(`http://127.0.0.1:${port}/metrics`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'text/plain; version=0.0.4; charset=utf-8');
+    const body = await res.text();
+    assert.ok(body.endsWith('\n'));
+    assert.deepEqual(body.trimEnd().split('\n').filter(line => !line.startsWith('# HELP ')), [
+      '# TYPE zorv_signaling_active_rooms gauge',
+      `zorv_signaling_active_rooms ${rooms}`,
+      '# TYPE zorv_signaling_connected_peers gauge',
+      `zorv_signaling_connected_peers ${peers}`,
+      '# TYPE zorv_signaling_relayed_messages_total counter',
+      `zorv_signaling_relayed_messages_total ${relayed}`,
+    ]);
+  }
+
+  async function join(ws: WebSocket, roomId: string, peerId: string) {
+    const reply = nextJsonMessage(ws);
+    ws.send(JSON.stringify({ type: 'join-room', roomId, peerId }));
+    assert.equal((await reply).type, 'room-peers');
+  }
+
+  try {
+    await waitForHealth(port);
+    await checkMetrics(0, 0, 0);
+    const a = new WebSocket(`ws://127.0.0.1:${port}`);
+    const b = new WebSocket(`ws://127.0.0.1:${port}`);
+    await Promise.all([waitForOpen(a), waitForOpen(b)]);
+    await join(a, 'one', 'alice');
+    await join(b, 'two', 'bob');
+    await checkMetrics(2, 2, 0);
+
+    await join(b, 'one', 'bob');
+    const signal = nextJsonMessage(b);
+    a.send(JSON.stringify({ type: 'signal', to: 'missing', data: {} }));
+    a.send(JSON.stringify({ type: 'signal', to: 'bob', data: {} }));
+    assert.equal((await signal).type, 'signal');
+    await checkMetrics(1, 2, 1);
+
+    const left = nextJsonMessage(a);
+    b.close();
+    assert.equal((await left).type, 'peer-left');
+    await checkMetrics(1, 1, 1);
+    a.close();
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
 test('signaling server handles malformed JSON and keeps the connection open', async () => {
   const port = 20000 + Math.floor(Math.random() * 10000);
   const child = spawn(process.execPath, [serverEntry], {
