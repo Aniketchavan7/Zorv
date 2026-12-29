@@ -655,7 +655,7 @@ export function App() {
             <span>room</span>
             <strong>{roomId}</strong>
           </div>
-          <button type="button" className="btn" onClick={() => void handleCopyLink()}>
+          <button type="button" className="btn" aria-label="Copy room link" title="Copy room link" onClick={() => void handleCopyLink()}>
             {copied ? 'Copied!' : 'Copy Room Link'}
           </button>
         </div>
@@ -666,6 +666,7 @@ export function App() {
             className="btn"
             disabled={!ready || !canUndo}
             onClick={handleUndo}
+            aria-label="Undo"
             title="Undo (Ctrl+Z / Cmd+Z)"
           >
             Undo
@@ -675,6 +676,7 @@ export function App() {
             className="btn"
             disabled={!ready || !canRedo}
             onClick={handleRedo}
+            aria-label="Redo"
             title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
           >
             Redo
@@ -682,6 +684,9 @@ export function App() {
           <button
             type="button"
             className={`btn ${showPreview ? 'btn-active' : ''}`}
+            aria-label="Preview"
+            aria-pressed={showPreview}
+            title="Toggle markdown preview"
             onClick={() => setShowPreview((v) => !v)}
           >
             Preview
@@ -689,6 +694,9 @@ export function App() {
           <button
             type="button"
             className={`btn ${showInspector ? 'btn-active' : ''}`}
+            aria-label="Inspector"
+            aria-pressed={showInspector}
+            title="Toggle CRDT inspector"
             onClick={() => setShowInspector((v) => !v)}
           >
             Inspector
