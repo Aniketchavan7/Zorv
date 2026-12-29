@@ -1000,14 +1000,81 @@ StateVector YataDoc::common_frontier(const std::vector<StateVector>& peer_fronti
     return frontier;
 }
 
-size_t YataDoc::compact_tombstones(const std::vector<StateVector>& peer_frontiers) {
-    if (peer_frontiers.empty()) {
-        return 0;
+bool YataDoc::can_compact_tombstones(const StateVector& frontier) const {
+    const LeafNode* leaf = head_leaf_;
+    while (leaf != nullptr) {
+        for (const Block* block : leaf->blocks) {
+            if (!block->is_deleted || block->compacted) {
+                continue;
+            }
+            std::optional<uint32_t> acknowledged = frontier.get(block->id.client_id);
+            if (acknowledged.has_value() && block->id.clock <= *acknowledged) {
+                return true;
+            }
+        }
+        leaf = leaf->next;
     }
-    return compact_tombstones(common_frontier(peer_frontiers));
+    return false;
 }
 
-size_t YataDoc::compact_tombstones(const StateVector& frontier) {
+size_t YataDoc::coalesce_compacted_tombstones() {
+    size_t merged = 0;
+    LeafNode* leaf = head_leaf_;
+    while (leaf != nullptr) {
+        size_t i = 0;
+        while (i + 1 < leaf->blocks.size()) {
+            Block* a = leaf->blocks[i];
+            Block* b = leaf->blocks[i + 1];
+            const bool contiguous =
+                a->is_deleted && a->compacted &&
+                b->is_deleted && b->compacted &&
+                a->id.client_id == b->id.client_id &&
+                b->id.clock >= a->id.clock &&
+                (b->id.clock - a->id.clock) == a->len &&
+                a->len <= std::numeric_limits<uint32_t>::max() - b->len &&
+                b->left_origin.has_value() &&
+                *b->left_origin == a->end_id() &&
+                b->right_origin == a->right_origin &&
+                b->parent_blk == a &&
+                !b->side_left &&
+                a->right_children.size() == 1 &&
+                a->right_children[0] == b &&
+                b->left_children.empty();
+
+            if (!contiguous) {
+                ++i;
+                continue;
+            }
+
+            a->len += b->len;
+            a->right_children = std::move(b->right_children);
+            for (Block* child : a->right_children) {
+                child->parent_blk = a;
+            }
+            b->parent_blk = nullptr;
+            b->leaf = nullptr;
+            b->leaf_idx = 0;
+
+            auto client_it = client_blocks_.find(b->id.client_id);
+            if (client_it != client_blocks_.end()) {
+                client_it->second.erase(b->id.clock);
+            }
+
+            leaf->blocks.erase(leaf->blocks.begin() + static_cast<std::ptrdiff_t>(i + 1));
+            for (size_t k = i + 1; k < leaf->blocks.size(); ++k) {
+                leaf->blocks[k]->leaf_idx = k;
+            }
+            --total_blocks_;
+            add_tree_delta(leaf, -1, 0);
+            ++merged;
+        }
+        leaf = leaf->next;
+    }
+    return merged;
+}
+
+CompactionReport YataDoc::gc_tombstones(const StateVector& frontier) {
+    CompactionReport report;
     std::vector<Block*> blocks;
     blocks.reserve(total_blocks_);
     const LeafNode* leaf = head_leaf_;
@@ -1016,7 +1083,6 @@ size_t YataDoc::compact_tombstones(const StateVector& frontier) {
         leaf = leaf->next;
     }
 
-    size_t collected = 0;
     for (Block* block : blocks) {
         if (!block->is_deleted || block->compacted) {
             continue;
@@ -1028,14 +1094,40 @@ size_t YataDoc::compact_tombstones(const StateVector& frontier) {
         if (block->end_id().clock > *acknowledged) {
             split_block(block, static_cast<size_t>(*acknowledged - block->id.clock + 1));
         }
-        collected += block->len;
+        report.compacted_chars += block->len;
+        report.reclaimed_bytes += block->text.size();
         total_tombstone_chars_ -= block->len;
         total_compacted_chars_ += block->len;
         block->text.clear();
         block->text.shrink_to_fit();
         block->compacted = true;
     }
-    return collected;
+
+    report.coalesced_blocks = coalesce_compacted_tombstones();
+    report.remaining_tombstone_chars = total_tombstone_chars_;
+    report.remaining_blocks = total_blocks_;
+    return report;
+}
+
+CompactionReport YataDoc::gc_tombstones(const std::vector<StateVector>& peer_frontiers) {
+    if (peer_frontiers.empty()) {
+        CompactionReport report;
+        report.remaining_tombstone_chars = total_tombstone_chars_;
+        report.remaining_blocks = total_blocks_;
+        return report;
+    }
+    return gc_tombstones(common_frontier(peer_frontiers));
+}
+
+size_t YataDoc::compact_tombstones(const std::vector<StateVector>& peer_frontiers) {
+    if (peer_frontiers.empty()) {
+        return 0;
+    }
+    return compact_tombstones(common_frontier(peer_frontiers));
+}
+
+size_t YataDoc::compact_tombstones(const StateVector& frontier) {
+    return gc_tombstones(frontier).compacted_chars;
 }
 
 std::vector<uint8_t> YataDoc::compact_snapshot() const {

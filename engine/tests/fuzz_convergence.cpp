@@ -1448,6 +1448,140 @@ void test_incremental_delta_malformed_fuzz(TestRunner& tr) {
     check_rejected(trailing);
 }
 
+void test_tombstone_gc_coalescing_and_reclaim(TestRunner& tr) {
+    YataDoc a(1);
+    YataDoc b(2);
+
+    // Insert 400 chars, then delete in alternating chunks to fragment via split_block.
+    std::string payload(400, 'x');
+    a.local_insert(0, payload);
+    for (size_t i = 0; i < 100; ++i) {
+        a.local_delete(i * 2, 2);
+    }
+    a.local_delete(0, a.get_stats().active_chars);
+    a.local_insert(0, "keep");
+
+    // Before b has synced, common frontier is empty: GC must not compact anything.
+    const StateVector empty_common = YataDoc::common_frontier({a.get_state_vector(), b.get_state_vector()});
+    CHECK(tr, !a.can_compact_tombstones(empty_common));
+    const auto pre_report = a.gc_tombstones({a.get_state_vector(), b.get_state_vector()});
+    CHECK(tr, pre_report.compacted_chars == 0 && pre_report.coalesced_blocks == 0);
+
+    // Sync b with a so both peers have observed all insertions and deletions.
+    const auto delta = crdt::codec::encode_delta(a, b.get_state_vector());
+    CHECK(tr, crdt::codec::apply_delta(b, delta));
+    CHECK(tr, b.get_text() == "keep");
+
+    const size_t blocks_before = a.get_stats().block_count;
+    const StateVector safe_sv = YataDoc::common_frontier({a.get_state_vector(), b.get_state_vector()});
+    CHECK(tr, a.can_compact_tombstones(safe_sv));
+
+    const auto report_a = a.gc_tombstones({a.get_state_vector(), b.get_state_vector()});
+    const auto report_b = b.gc_tombstones({a.get_state_vector(), b.get_state_vector()});
+    CHECK(tr, report_a.compacted_chars == 400);
+    CHECK(tr, report_a.reclaimed_bytes == 400);
+    CHECK(tr, report_a.coalesced_blocks > 0);
+    CHECK(tr, report_a.remaining_blocks < blocks_before);
+    CHECK(tr, report_a.remaining_tombstone_chars == 0);
+    CHECK(tr, report_b.compacted_chars == 400);
+    CHECK(tr, !a.can_compact_tombstones(safe_sv));
+    CHECK(tr, a.get_text() == "keep" && b.get_text() == "keep");
+    CHECK(tr, a.get_state_vector().entries() == b.get_state_vector().entries());
+
+    // Subsequent edits after GC still converge cleanly.
+    a.local_insert(4, "-after-gc");
+    b.local_insert(0, "pre-");
+    const auto d_ab = crdt::codec::encode_delta(a, b.get_state_vector());
+    const auto d_ba = crdt::codec::encode_delta(b, a.get_state_vector());
+    CHECK(tr, crdt::codec::apply_delta(b, d_ab));
+    CHECK(tr, crdt::codec::apply_delta(a, d_ba));
+    CHECK(tr, a.get_text() == b.get_text());
+    CHECK(tr, a.get_text() == "pre-keep-after-gc");
+}
+
+void test_fuzz_tombstone_gc_concurrent_resplits(TestRunner& tr) {
+    constexpr size_t kPeers = 4;
+    constexpr size_t kRounds = 250;
+    std::mt19937_64 rng(0x159C049AC7ULL);
+
+    std::vector<std::unique_ptr<YataDoc>> peers;
+    peers.reserve(kPeers);
+    for (size_t i = 0; i < kPeers; ++i) {
+        peers.push_back(std::make_unique<YataDoc>(static_cast<uint64_t>(i + 1)));
+    }
+
+    size_t total_compacted = 0;
+    size_t total_coalesced = 0;
+
+    for (size_t round = 0; round < kRounds; ++round) {
+        const size_t actor = static_cast<size_t>(rng() % kPeers);
+        const size_t cur_len = peers[actor]->get_stats().active_chars;
+        if (cur_len == 0 || (rng() % 3) != 0) {
+            const size_t pos = cur_len == 0 ? 0 : static_cast<size_t>(rng() % (cur_len + 1));
+            const size_t len = 1 + static_cast<size_t>(rng() % 4);
+            std::string chunk(len, static_cast<char>('a' + ((round + actor) % 26)));
+            peers[actor]->local_insert(pos, chunk);
+        } else {
+            const size_t pos = static_cast<size_t>(rng() % cur_len);
+            const size_t len = 1 + static_cast<size_t>(rng() % std::min<size_t>(4, cur_len - pos));
+            peers[actor]->local_delete(pos, len);
+        }
+
+        // Periodically sync pairs and run tombstone GC on the minimum state vector.
+        if ((round % 5) == 0) {
+            const size_t p1 = static_cast<size_t>(rng() % kPeers);
+            const size_t p2 = (p1 + 1 + static_cast<size_t>(rng() % (kPeers - 1))) % kPeers;
+            const auto d12 = crdt::codec::encode_delta(*peers[p1], peers[p2]->get_state_vector());
+            const auto d21 = crdt::codec::encode_delta(*peers[p2], peers[p1]->get_state_vector());
+            CHECK(tr, crdt::codec::apply_delta(*peers[p2], d12));
+            CHECK(tr, crdt::codec::apply_delta(*peers[p1], d21));
+        }
+
+        if ((round % 25) == 0) {
+            std::vector<StateVector> svs;
+            svs.reserve(kPeers);
+            for (const auto& p : peers) {
+                svs.push_back(p->get_state_vector());
+            }
+            for (auto& p : peers) {
+                const auto rep = p->gc_tombstones(svs);
+                total_compacted += rep.compacted_chars;
+                total_coalesced += rep.coalesced_blocks;
+            }
+        }
+    }
+
+    // Full star-topology sync after all rounds + GC.
+    for (size_t i = 1; i < kPeers; ++i) {
+        const auto d = crdt::codec::encode_delta(*peers[i], peers[0]->get_state_vector());
+        CHECK(tr, crdt::codec::apply_delta(*peers[0], d));
+    }
+    for (size_t i = 1; i < kPeers; ++i) {
+        const auto d = crdt::codec::encode_delta(*peers[0], peers[i]->get_state_vector());
+        CHECK(tr, crdt::codec::apply_delta(*peers[i], d));
+    }
+
+    // Final GC pass across all peers.
+    std::vector<StateVector> final_svs;
+    final_svs.reserve(kPeers);
+    for (const auto& p : peers) {
+        final_svs.push_back(p->get_state_vector());
+    }
+    for (auto& p : peers) {
+        const auto rep = p->gc_tombstones(final_svs);
+        total_compacted += rep.compacted_chars;
+        total_coalesced += rep.coalesced_blocks;
+    }
+
+    const std::string expected = peers[0]->get_text();
+    for (size_t i = 1; i < kPeers; ++i) {
+        CHECK(tr, peers[i]->get_text() == expected);
+        CHECK(tr, peers[i]->get_state_vector().entries() == peers[0]->get_state_vector().entries());
+    }
+    CHECK(tr, total_compacted > 0);
+    (void)total_coalesced;
+}
+
 }
 
 int main() {
@@ -1476,6 +1610,8 @@ int main() {
     tr.run("zorv_list_50k_stress", [&] { test_zorv_list_50k_stress(tr); });
     tr.run("incremental_delta_compactness_and_roundtrip", [&] { test_incremental_delta_compactness_and_roundtrip(tr); });
     tr.run("incremental_delta_malformed_fuzz", [&] { test_incremental_delta_malformed_fuzz(tr); });
+    tr.run("tombstone_gc_coalescing_and_reclaim", [&] { test_tombstone_gc_coalescing_and_reclaim(tr); });
+    tr.run("fuzz_tombstone_gc_concurrent_resplits", [&] { test_fuzz_tombstone_gc_concurrent_resplits(tr); });
 
     auto end = std::chrono::steady_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
