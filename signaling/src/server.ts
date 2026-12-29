@@ -116,11 +116,34 @@ function checkRateLimit(ws: ClientSocket): boolean {
 }
 
 const rooms = new Map<string, Map<string, ClientSocket>>();
+let relayedMessages = 0;
 
-function sendJson(ws: WebSocket, payload: unknown): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
+function formatMetrics(): string {
+  let connectedPeers = 0;
+  for (const room of rooms.values()) {
+    connectedPeers += room.size;
   }
+
+  return [
+    '# HELP zorv_signaling_active_rooms Rooms with at least one peer.',
+    '# TYPE zorv_signaling_active_rooms gauge',
+    `zorv_signaling_active_rooms ${rooms.size}`,
+    '# HELP zorv_signaling_connected_peers Peers currently joined to rooms.',
+    '# TYPE zorv_signaling_connected_peers gauge',
+    `zorv_signaling_connected_peers ${connectedPeers}`,
+    '# HELP zorv_signaling_relayed_messages_total Signals forwarded to peers since startup.',
+    '# TYPE zorv_signaling_relayed_messages_total counter',
+    `zorv_signaling_relayed_messages_total ${relayedMessages}`,
+    '',
+  ].join('\n');
+}
+
+function sendJson(ws: WebSocket, payload: unknown): boolean {
+  if (ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  ws.send(JSON.stringify(payload));
+  return true;
 }
 
 function leaveCurrentRoom(ws: ClientSocket): void {
@@ -220,11 +243,9 @@ function handleSignal(ws: ClientSocket, msg: SignalMessage): void {
   if (!target) {
     return;
   }
-  sendJson(target, {
-    type: 'signal',
-    from: ws.peerId,
-    data: msg.data,
-  });
+  if (sendJson(target, { type: 'signal', from: ws.peerId, data: msg.data })) {
+    relayedMessages++;
+  }
 }
 
 const server = createServer((req, res) => {
@@ -232,6 +253,11 @@ const server = createServer((req, res) => {
   if (req.method === 'GET' && pathname === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('ok');
+    return;
+  }
+  if (req.method === 'GET' && pathname === '/metrics') {
+    res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+    res.end(formatMetrics());
     return;
   }
   res.writeHead(404);
