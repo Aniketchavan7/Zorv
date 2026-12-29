@@ -274,6 +274,26 @@ export async function clearRoom(roomId: string): Promise<void> {
   await transactionDone(tx);
 }
 
+export async function listRooms(): Promise<string[]> {
+  const db = await openDatabase();
+  const tx = db.transaction([STORE_SNAPSHOTS, STORE_OPS], 'readonly');
+  const snapshotsStore = tx.objectStore(STORE_SNAPSHOTS);
+  const opsStore = tx.objectStore(STORE_OPS);
+  const [snapKeys, opsRecords] = await Promise.all([
+    requestToPromise<IDBValidKey[]>(snapshotsStore.getAllKeys()),
+    requestToPromise<OpRecord[]>(opsStore.getAll()),
+  ]);
+  await transactionDone(tx);
+  const rooms = new Set<string>();
+  for (const key of snapKeys) {
+    if (typeof key === 'string' && key) rooms.add(key);
+  }
+  for (const rec of opsRecords) {
+    if (rec.roomId) rooms.add(rec.roomId);
+  }
+  return Array.from(rooms).sort();
+}
+
 export class PersistenceSession {
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
