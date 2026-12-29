@@ -194,6 +194,26 @@ body,
   width: 100%;
 }
 
+.export-menu {
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+/* Older browsers show the menu in the middle of the screen instead. */
+@supports (position-area: bottom span-right) {
+  .export-menu {
+    inset: auto;
+    margin: 4px 0 0;
+    position-area: bottom span-right;
+  }
+}
+
+.export-menu .btn + .btn {
+  margin-top: 4px;
+}
+
 .workspace {
   display: flex;
   flex: 1;
