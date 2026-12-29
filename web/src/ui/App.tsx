@@ -7,6 +7,7 @@ import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePee
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
 import { getCurrentTheme, saveTheme, type Theme } from './theme';
+import { getNextMenuItemIndex } from './exportMenu';
 
 const PEER_COLORS = [
   '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
@@ -185,6 +186,9 @@ export function App() {
   const [showPreview, setShowPreview] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const [theme, setTheme] = useState<Theme>(getCurrentTheme);
 
   const [transportMode, setTransportMode] = useState<TransportMode>(initialTransport.mode);
@@ -707,6 +711,75 @@ export function App() {
 
   const remotePeers = useMemo(() => Object.values(remoteCursorsMap), [remoteCursorsMap]);
 
+  useEffect(() => {
+    const menuEl = exportMenuRef.current;
+    if (!menuEl) {
+      return;
+    }
+    const handleToggle = (event: Event) => {
+      const nextOpen = (event as Event & { newState?: string }).newState === 'open';
+      setExportMenuOpen(nextOpen);
+      if (nextOpen) {
+        const firstItem = menuEl.querySelector<HTMLButtonElement>('[role="menuitem"]');
+        firstItem?.focus();
+      } else if (menuEl.contains(document.activeElement)) {
+        exportButtonRef.current?.focus();
+      }
+    };
+    menuEl.addEventListener('toggle', handleToggle);
+    return () => {
+      menuEl.removeEventListener('toggle', handleToggle);
+    };
+  }, []);
+
+  const handleExportButtonKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
+      return;
+    }
+    const menuEl = exportMenuRef.current;
+    if (!menuEl) {
+      return;
+    }
+    e.preventDefault();
+    if (!exportMenuOpen && typeof menuEl.showPopover === 'function') {
+      menuEl.showPopover();
+    }
+    const items = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    if (items.length > 0) {
+      const idx = e.key === 'ArrowUp' ? items.length - 1 : 0;
+      items[idx].focus();
+    }
+  };
+
+  const handleExportMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const menuEl = exportMenuRef.current;
+    if (!menuEl) {
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof menuEl.hidePopover === 'function') {
+        menuEl.hidePopover();
+      }
+      exportButtonRef.current?.focus();
+      return;
+    }
+    if (e.key === 'Tab') {
+      if (typeof menuEl.hidePopover === 'function') {
+        menuEl.hidePopover();
+      }
+      return;
+    }
+    const items = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIndex = getNextMenuItemIndex(currentIndex, items.length, e.key);
+    if (nextIndex !== null) {
+      e.preventDefault();
+      items[nextIndex].focus();
+    }
+  };
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -766,14 +839,46 @@ export function App() {
             {copied ? 'Copied!' : 'Copy Room Link'}
           </button>
           <div>
-            <button type="button" className="btn" disabled={!ready} aria-label="Export" title="Download the document" popoverTarget="export-menu">
+            <button
+              ref={exportButtonRef}
+              type="button"
+              className="btn"
+              disabled={!ready}
+              aria-label="Export"
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              aria-controls="export-menu"
+              title="Download the document"
+              popoverTarget="export-menu"
+              onKeyDown={handleExportButtonKeyDown}
+            >
               Export ▾
             </button>
-            <div id="export-menu" className="export-menu" popover="auto">
-              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'md')}>
+            <div
+              id="export-menu"
+              ref={exportMenuRef}
+              className="export-menu"
+              popover="auto"
+              role="menu"
+              aria-label="Export options"
+              onKeyDown={handleExportMenuKeyDown}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="btn btn-full"
+                popoverTarget="export-menu"
+                onClick={() => downloadDocument(roomId, previewText, 'md')}
+              >
                 Markdown (.md)
               </button>
-              <button type="button" className="btn btn-full" popoverTarget="export-menu" onClick={() => downloadDocument(roomId, previewText, 'txt')}>
+              <button
+                type="button"
+                role="menuitem"
+                className="btn btn-full"
+                popoverTarget="export-menu"
+                onClick={() => downloadDocument(roomId, previewText, 'txt')}
+              >
                 Plain text (.txt)
               </button>
             </div>
